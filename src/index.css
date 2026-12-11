@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    color: #1f2329;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "tnum";
+  }
+}
+
+/* Native Feishu-style ultra-subtle scrollbars (hidden when idle on desktop, visible on hover) */
+.feishu-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.feishu-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.feishu-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 3px;
+}
+
+.feishu-scroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(143, 149, 158, 0.32);
+}
+
+.feishu-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(143, 149, 158, 0.52);
+}
+
+/* Unresponded (needs_action) subtle diagonal stripe accent bar */
+.feishu-bar-tentative {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    currentColor,
+    currentColor 3px,
+    rgba(255, 255, 255, 0.85) 3px,
+    rgba(255, 255, 255, 0.85) 6px
+  );
+}

@@ -1,0 +1,42 @@
+[package]
+name = "lark-desk-calendar"
+version = "1.0.0"
+description = "Lightweight Windows desktop calendar widget replicating Feishu native Calendar via lark-cli"
+authors = ["haruna-AIdev"]
+edition = "2021"
+
+[lib]
+name = "lark_desk_calendar_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["process", "rt-multi-thread", "time", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+window-vibrancy = "0.8.1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Networking_WinHttp",
+] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

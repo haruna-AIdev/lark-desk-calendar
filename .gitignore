@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+dist/
+
+# Tauri / Rust
+src-tauri/target/
+src-tauri/gen/
+
+# Private local reference screenshots (contain personal calendar data — never commit!)
+docs/references/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.local

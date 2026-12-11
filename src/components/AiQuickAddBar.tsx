@@ -1,0 +1,148 @@
+import { CornerDownLeft, Loader2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  buildFourteenDayCalendarContext,
+  formatLocalIsoWithOffset,
+} from "../lib/dateUtils";
+import { quickAddEventWithLlm } from "../lib/tauri";
+import type { AiQuickAddConfig, QuickAddOutcome } from "../types/calendar";
+
+interface AiQuickAddBarProps {
+  open: boolean;
+  config: AiQuickAddConfig;
+  onClose: () => void;
+  onCreated: (outcome: QuickAddOutcome) => void;
+}
+
+function createIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `ldc_${crypto.randomUUID().replace(/-/g, "").slice(0, 28)}`;
+  }
+  return `ldc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export function AiQuickAddBar({
+  open,
+  config,
+  onClose,
+  onCreated,
+}: AiQuickAddBarProps) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [text, setText] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Reuse the same idempotency key when retrying an identical prompt after a timeout so Feishu never creates duplicates
+  const draftIdempRef = useRef<{ prompt: string; key: string } | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setError(null);
+      setTimeout(() => inputRef.current?.focus(), 20);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, submitting, onClose]);
+
+  if (!open) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const prompt = text.trim();
+    if (!prompt || submitting) return;
+
+    if (!draftIdempRef.current || draftIdempRef.current.prompt !== prompt) {
+      draftIdempRef.current = { prompt, key: createIdempotencyKey() };
+    }
+    const idempotencyKey = draftIdempRef.current.key;
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      const now = new Date();
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
+      const outcome = await quickAddEventWithLlm({
+        prompt,
+        nowIso: formatLocalIsoWithOffset(now),
+        timezone: tz,
+        calendarContext: buildFourteenDayCalendarContext(now),
+        idempotencyKey,
+        cfg: config,
+      });
+      draftIdempRef.current = null;
+      setText("");
+      onClose();
+      onCreated(outcome);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (rawMsg.includes("超时")) {
+        setError(`${rawMsg}（直接再次点「添加」将自动防重提交，不会重复建会）`);
+      } else {
+        setError(rawMsg);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-x-0 top-[46px] z-50 flex justify-center px-4 pointer-events-none">
+      <div className="w-full max-w-[540px] pointer-events-auto rounded-[10px] bg-white/98 backdrop-blur-md border border-[#3370FF]/35 shadow-[0_12px_32px_rgba(31,35,41,0.16)] overflow-hidden">
+        <form onSubmit={handleSubmit} className="flex items-center gap-2 px-3 py-2">
+          <input
+            ref={inputRef}
+            type="text"
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value);
+              if (error) setError(null);
+            }}
+            disabled={submitting}
+            placeholder="说出或输入日程，如「明天下午3点半产品评审一小时，开视频会」…"
+            className="flex-1 min-w-0 bg-transparent text-[13px] text-[#1F2329] placeholder:text-[#8F959E] focus:outline-none select-text"
+          />
+          <button
+            type="submit"
+            disabled={submitting || !text.trim()}
+            className="h-[28px] px-2.5 shrink-0 rounded-[6px] bg-[#3370FF] hover:bg-[#245BDB] disabled:opacity-45 text-white text-[12px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+          >
+            {submitting ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>写入中</span>
+              </>
+            ) : (
+              <>
+                <span>添加</span>
+                <CornerDownLeft className="w-3 h-3" />
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={onClose}
+            className="w-[26px] h-[26px] shrink-0 rounded-[6px] flex items-center justify-center text-[#646A73] hover:bg-[#F2F3F5] cursor-pointer"
+            title="关闭 (Esc)"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </form>
+        {error && (
+          <div className="px-3 py-1.5 bg-[#FEF5F4] border-t border-[#FBDCD9] text-[11.5px] text-[#C22723] break-words">
+            {error}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
