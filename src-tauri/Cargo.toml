@@ -1,6 +1,6 @@
 [package]
 name = "lark-desk-calendar"
-version = "1.1.0"
+version = "1.1.1"
 description = "Lightweight Windows desktop calendar widget replicating Feishu native Calendar via lark-cli"
 authors = ["haruna-AIdev"]
 edition = "2021"

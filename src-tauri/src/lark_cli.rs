@@ -540,7 +540,7 @@ pub struct CreateEventInput {
     pub idempotency_key: Option<String>,
 }
 
-pub async fn create_primary_event(input: CreateEventInput) -> Result<CreatedEventResult, String> {
+fn build_create_event_body(input: &CreateEventInput) -> Result<Value, String> {
     let tz = input
         .timezone
         .as_deref()
@@ -582,11 +582,16 @@ pub async fn create_primary_event(input: CreateEventInput) -> Result<CreatedEven
         "end_time": end_obj,
         "need_notification": false,
         "free_busy_status": "busy",
-        "reminders": [{ "minutes": 10 }],
         "vchat": {
             "vc_type": if input.need_video_meeting { "vc" } else { "no_meeting" }
         }
     });
+
+    // Timed events default to 10-minute advance reminder; all-day events omit reminders so Feishu
+    // uses the user's native all-day default instead of reminding at 23:50 the night before.
+    if !input.is_all_day {
+        body["reminders"] = serde_json::json!([{ "minutes": 10 }]);
+    }
 
     if let Some(desc) = input.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         body["description"] = Value::String(desc.to_string());
@@ -600,6 +605,11 @@ pub async fn create_primary_event(input: CreateEventInput) -> Result<CreatedEven
         body["location"] = serde_json::json!({ "name": loc });
     }
 
+    Ok(body)
+}
+
+pub async fn create_primary_event(input: CreateEventInput) -> Result<CreatedEventResult, String> {
+    let body = build_create_event_body(&input)?;
     let data_str = body.to_string();
     let idemp_clean = input
         .idempotency_key
@@ -777,7 +787,10 @@ fn _is_existing_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_instance_limit_error, session_created_events};
+    use super::{
+        build_create_event_body, looks_like_instance_limit_error, session_created_events,
+        CreateEventInput,
+    };
 
     #[test]
     fn test_limit_error_detection() {
@@ -796,5 +809,45 @@ mod tests {
             Some("cal_secondary")
         );
         guard.remove("test_owned_evt");
+    }
+
+    #[test]
+    fn test_build_create_event_body_all_day_and_timed() {
+        let all_day = build_create_event_body(&CreateEventInput {
+            calendar_id: Some("primary".to_string()),
+            summary: "年假".to_string(),
+            description: None,
+            location_name: None,
+            is_all_day: true,
+            start_timestamp: None,
+            end_timestamp: None,
+            start_date: Some("2026-12-16".to_string()),
+            end_date: Some("2026-12-17".to_string()),
+            timezone: Some("Asia/Shanghai".to_string()),
+            need_video_meeting: false,
+            idempotency_key: None,
+        })
+        .expect("all-day payload should build");
+        assert_eq!(all_day["start_time"]["date"], "2026-12-16");
+        assert_eq!(all_day["end_time"]["date"], "2026-12-17");
+        assert!(all_day.get("reminders").is_none());
+
+        let timed = build_create_event_body(&CreateEventInput {
+            calendar_id: Some("primary".to_string()),
+            summary: "对齐".to_string(),
+            description: None,
+            location_name: None,
+            is_all_day: false,
+            start_timestamp: Some(1_797_300_000),
+            end_timestamp: Some(1_797_303_600),
+            start_date: None,
+            end_date: None,
+            timezone: Some("Asia/Shanghai".to_string()),
+            need_video_meeting: true,
+            idempotency_key: None,
+        })
+        .expect("timed payload should build");
+        assert_eq!(timed["reminders"][0]["minutes"], 10);
+        assert_eq!(timed["vchat"]["vc_type"], "vc");
     }
 }

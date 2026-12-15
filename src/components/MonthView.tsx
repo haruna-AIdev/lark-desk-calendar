@@ -287,7 +287,28 @@ export function MonthView({
           const visibleEvents = dayEvents.slice(0, visibleCount);
           const hiddenCount = dayEvents.length - visibleEvents.length;
 
-          const isDraftDay = Boolean(createDraft && isSameDay(createDraft.start, day));
+          const dayKey = toDayKey(day);
+          const draftStartKey = createDraft ? toDayKey(createDraft.start) : null;
+          const draftEndDate =
+            createDraft && createDraft.isAllDay
+              ? new Date(
+                  createDraft.end.getFullYear(),
+                  createDraft.end.getMonth(),
+                  createDraft.end.getDate() - 1,
+                  0,
+                  0,
+                  0,
+                  0
+                )
+              : null;
+          const draftEndKey = createDraft
+            ? createDraft.isAllDay && draftEndDate
+              ? toDayKey(draftEndDate >= createDraft.start ? draftEndDate : createDraft.start)
+              : toDayKey(createDraft.start)
+            : null;
+          const isDraftDay = Boolean(
+            draftStartKey && draftEndKey && dayKey >= draftStartKey && dayKey <= draftEndKey
+          );
 
           return (
             <div

@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getPaletteForFeishuColor } from "../lib/colors";
 import {
   addDays,
+  computeDefaultDaySlotRange,
   formatLocalIsoWithOffset,
   formatTimeHM,
   parseLocalDateKey,
@@ -94,12 +95,14 @@ export function QuickCreateEventPopover({
     if (!draft) return;
     setSummary(draft.summary || "");
     setStartDateKey(toDayKey(draft.start));
-    setStartTimeHM(formatTimeHM(draft.start));
     if (draft.isAllDay) {
       const inclusiveEnd = addDays(draft.end, -1);
+      const fallbackTimed = computeDefaultDaySlotRange(draft.start, new Date());
+      setStartTimeHM(formatTimeHM(fallbackTimed.start));
       setEndDateKey(toDayKey(inclusiveEnd >= draft.start ? inclusiveEnd : draft.start));
-      setEndTimeHM("10:00");
+      setEndTimeHM(formatTimeHM(fallbackTimed.end));
     } else {
+      setStartTimeHM(formatTimeHM(draft.start));
       setEndDateKey(toDayKey(draft.end));
       setEndTimeHM(formatTimeHM(draft.end));
     }
@@ -145,14 +148,19 @@ export function QuickCreateEventPopover({
     const { anchorRect } = draft;
 
     let left = anchorRect.right + 10;
+    let centeredHorizontally = false;
     if (left + cardWidth > vw - margin) {
       left = anchorRect.left - cardWidth - 10;
     }
     if (left < margin) {
       left = Math.max(margin, Math.round((vw - cardWidth) / 2));
+      centeredHorizontally = true;
     }
 
-    let top = anchorRect.top - 16;
+    let top =
+      centeredHorizontally && anchorRect.height <= 64
+        ? anchorRect.bottom + (draft.isAllDay ? 32 : 10)
+        : anchorRect.top - 16;
     if (top + estimatedHeight > vh - margin) {
       top = Math.max(margin + 36, vh - estimatedHeight - margin);
     }

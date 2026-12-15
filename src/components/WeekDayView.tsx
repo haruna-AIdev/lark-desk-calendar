@@ -543,8 +543,25 @@ export function WeekDayView({
                     height: rect.height,
                   };
                   scheduleSlotClick(() => {
-                    const { start, end } = computeDefaultDaySlotRange(day, now);
-                    onClickTimeSlot?.(start, end, anchor, false);
+                    const s = new Date(
+                      day.getFullYear(),
+                      day.getMonth(),
+                      day.getDate(),
+                      0,
+                      0,
+                      0,
+                      0
+                    );
+                    const endAllDay = new Date(
+                      day.getFullYear(),
+                      day.getMonth(),
+                      day.getDate() + 1,
+                      0,
+                      0,
+                      0,
+                      0
+                    );
+                    onClickTimeSlot?.(s, endAllDay, anchor, true);
                   });
                 }}
                 onDoubleClick={() => {
@@ -552,7 +569,8 @@ export function WeekDayView({
                   const { start, end } = computeDefaultDaySlotRange(day, now);
                   onDoubleClickTimeSlot?.(start, end);
                 }}
-                className={`border-l ${borderClass} px-2 pt-1 pb-1 flex flex-col select-none`}
+                title="单击添加全天日程，双击前往飞书新建"
+                className={`border-l ${borderClass} px-2 pt-1 pb-1 flex flex-col select-none cursor-pointer hover:bg-[#1F2329]/[0.03] transition-colors`}
               >
                 <span
                   className={`text-[11.5px] leading-[15px] ${
@@ -574,83 +592,134 @@ export function WeekDayView({
         </div>
       </div>
 
-      {/* Optional All-Day Strip (capped height so dense all-day rows never crush the 08:00-24:00 grid) */}
-      {hasAnyAllDay && (
-        <div className={`shrink-0 flex border-b ${headerBorderClass} max-h-[82px] overflow-y-auto feishu-scroll`}>
-          <div className="w-[52px] shrink-0 flex items-start justify-end pr-2 pt-1">
-            <span className="text-[10px] text-[#646A73]">全天</span>
+      {/* Optional All-Day Strip (auto-appears when week has all-day events OR user is drafting an all-day event) */}
+      {(() => {
+        const allDayDraftStartKey =
+          createDraft && createDraft.isAllDay ? toDayKey(createDraft.start) : null;
+        const allDayDraftEndDate =
+          createDraft && createDraft.isAllDay
+            ? new Date(
+                createDraft.end.getFullYear(),
+                createDraft.end.getMonth(),
+                createDraft.end.getDate() - 1,
+                0,
+                0,
+                0,
+                0
+              )
+            : null;
+        const allDayDraftEndKey =
+          createDraft && createDraft.isAllDay && allDayDraftEndDate
+            ? toDayKey(
+                allDayDraftEndDate >= createDraft.start
+                  ? allDayDraftEndDate
+                  : createDraft.start
+              )
+            : null;
+        const hasAllDayDraftInView = Boolean(
+          allDayDraftStartKey &&
+            allDayDraftEndKey &&
+            days.some((d) => {
+              const dk = toDayKey(d);
+              return dk >= allDayDraftStartKey && dk <= allDayDraftEndKey;
+            })
+        );
+
+        if (!hasAnyAllDay && !hasAllDayDraftInView) return null;
+
+        return (
+          <div className={`shrink-0 flex border-b ${headerBorderClass} max-h-[82px] overflow-y-auto feishu-scroll`}>
+            <div className="w-[52px] shrink-0 flex items-start justify-end pr-2 pt-1">
+              <span className="text-[10px] text-[#646A73]">全天</span>
+            </div>
+            <div
+              className="flex-1 grid pr-[5px]"
+              style={{ gridTemplateColumns: `repeat(${colCount}, minmax(0, 1fr))` }}
+            >
+              {days.map((day, idx) => {
+                const items = allDayByDay[idx];
+                const dayKey = toDayKey(day);
+                const showAllDayDraft = Boolean(
+                  allDayDraftStartKey &&
+                    allDayDraftEndKey &&
+                    dayKey >= allDayDraftStartKey &&
+                    dayKey <= allDayDraftEndKey
+                );
+                return (
+                  <div
+                    key={dayKey}
+                    onClick={(e) => {
+                      if (Date.now() < suppressClickUntilRef.current) return;
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const anchor: AnchorBox = {
+                        top: rect.top,
+                        left: rect.left,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                        width: rect.width,
+                        height: rect.height,
+                      };
+                      scheduleSlotClick(() => {
+                        const s = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0);
+                        const endAllDay = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1, 0, 0, 0, 0);
+                        onClickTimeSlot?.(s, endAllDay, anchor, true);
+                      });
+                    }}
+                    onDoubleClick={() => {
+                      cancelPendingSlotClick();
+                      const { start, end } = computeDefaultDaySlotRange(day, now);
+                      onDoubleClickTimeSlot?.(start, end);
+                    }}
+                    title="单击添加全天日程"
+                    className={`border-l ${borderClass} px-1 py-0.5 flex flex-col gap-0.5 min-h-[24px] select-none cursor-pointer`}
+                  >
+                    {items.map((ev) => {
+                      const palette = getPaletteForFeishuColor(ev.resolvedColor);
+                      const isPast = ev.endMs <= nowMs;
+                      const isSelected = selectedEventUid === ev.uid;
+                      return (
+                        <button
+                          key={ev.uid}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            cancelPendingSlotClick();
+                            onSelectEvent(ev, e.currentTarget.getBoundingClientRect());
+                          }}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            cancelPendingSlotClick();
+                            onDoubleClickEvent(ev);
+                          }}
+                          className={`w-full h-[19px] rounded-[4px] px-1.5 flex items-center text-left text-[11px] font-medium truncate transition-shadow cursor-pointer ${
+                            isSelected ? "ring-1 ring-[#3370FF] shadow-sm" : ""
+                          }`}
+                          style={{
+                            backgroundColor: isPast ? palette.pastBg : palette.bg,
+                            borderLeft: `3px solid ${isPast ? palette.pastBar : palette.bar}`,
+                            color: isPast ? palette.pastTitle : palette.title,
+                          }}
+                          title={ev.summary}
+                        >
+                          <span className="truncate">{ev.summary}</span>
+                        </button>
+                      );
+                    })}
+
+                    {showAllDayDraft && (
+                      <div className="w-full h-[19px] rounded-[4px] bg-[#E1ECFF]/95 border border-[#3370FF] border-l-[3px] px-1.5 flex items-center text-left text-[11px] font-medium text-[#1456F0] shadow-[0_1px_4px_rgba(51,112,255,0.22)] truncate pointer-events-none">
+                        <span className="truncate">
+                          {createDraft?.summary.trim() || "添加日程"}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </div>
-          <div
-            className="flex-1 grid pr-[5px]"
-            style={{ gridTemplateColumns: `repeat(${colCount}, minmax(0, 1fr))` }}
-          >
-            {days.map((day, idx) => {
-              const items = allDayByDay[idx];
-              return (
-                <div
-                  key={toDayKey(day)}
-                  onClick={(e) => {
-                    if (Date.now() < suppressClickUntilRef.current) return;
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const anchor: AnchorBox = {
-                      top: rect.top,
-                      left: rect.left,
-                      right: rect.right,
-                      bottom: rect.bottom,
-                      width: rect.width,
-                      height: rect.height,
-                    };
-                    scheduleSlotClick(() => {
-                      const s = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0);
-                      const endAllDay = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1, 0, 0, 0, 0);
-                      onClickTimeSlot?.(s, endAllDay, anchor, true);
-                    });
-                  }}
-                  onDoubleClick={() => {
-                    cancelPendingSlotClick();
-                    const { start, end } = computeDefaultDaySlotRange(day, now);
-                    onDoubleClickTimeSlot?.(start, end);
-                  }}
-                  className={`border-l ${borderClass} px-1 py-0.5 flex flex-col gap-0.5 min-h-[24px] select-none`}
-                >
-                  {items.map((ev) => {
-                    const palette = getPaletteForFeishuColor(ev.resolvedColor);
-                    const isPast = ev.endMs <= nowMs;
-                    const isSelected = selectedEventUid === ev.uid;
-                    return (
-                      <button
-                        key={ev.uid}
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          cancelPendingSlotClick();
-                          onSelectEvent(ev, e.currentTarget.getBoundingClientRect());
-                        }}
-                        onDoubleClick={(e) => {
-                          e.stopPropagation();
-                          cancelPendingSlotClick();
-                          onDoubleClickEvent(ev);
-                        }}
-                        className={`w-full h-[19px] rounded-[4px] px-1.5 flex items-center text-left text-[11px] font-medium truncate transition-shadow cursor-pointer ${
-                          isSelected ? "ring-1 ring-[#3370FF] shadow-sm" : ""
-                        }`}
-                        style={{
-                          backgroundColor: isPast ? palette.pastBg : palette.bg,
-                          borderLeft: `3px solid ${isPast ? palette.pastBar : palette.bar}`,
-                          color: isPast ? palette.pastTitle : palette.title,
-                        }}
-                        title={ev.summary}
-                      >
-                        <span className="truncate">{ev.summary}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 24-hour Timeline Grid (auto-fitted to 08:00-24:00) */}
       <div
