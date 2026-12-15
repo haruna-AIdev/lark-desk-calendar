@@ -6,10 +6,27 @@
 
 免费开源 · 不占任务栏 · 回到桌面依然留着 · 原地单击新建 / 拖拽改期调时长 · 可选说话快录与 8 秒撤回 · 约 3.70 MB
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-3370FF.svg)](./LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/haruna-AIdev/lark-desk-calendar?label=Latest%20Release&color=3370FF)](https://github.com/haruna-AIdev/lark-desk-calendar/releases/latest)
 [![Platform: Windows 11 / 10](https://img.shields.io/badge/Platform-Windows%2011%20%2F%2010-0078D4.svg)](#)
 [![Built with Tauri v2](https://img.shields.io/badge/Built%20with-Tauri%20v2-24C8DB.svg)](#)
-[![Sync: lark-cli](https://img.shields.io/badge/Sync-lark--cli%201.0.100-3370FF.svg)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-3370FF.svg)](./LICENSE)
+[![lark-cli](https://img.shields.io/badge/lark--cli-1.0.100-646A73.svg)](#)
+
+<p align="center">
+  <a href="https://github.com/haruna-AIdev/lark-desk-calendar/releases/latest/download/lark-desk-calendar.exe">
+    <img src="https://img.shields.io/badge/Download_Latest-Windows_.exe-3370FF?style=for-the-badge" alt="Download Latest Windows .exe" />
+  </a>
+  <br />
+  <a href="https://github.com/haruna-AIdev/lark-desk-calendar/releases/latest/download/lark-desk-calendar.exe"><b>点击直接下载最新版 lark-desk-calendar.exe（Windows 单文件，约 3.70 MB）</b></a>
+  <br />
+  <sub>
+    <a href="https://github.com/haruna-AIdev/lark-desk-calendar/releases/latest">查看最新版更新说明</a>
+    &nbsp;·&nbsp;
+    <a href="#install">2 分钟安装指引</a>
+    &nbsp;·&nbsp;
+    普通用户直接点上方下载 <code>.exe</code>，不用点页面上方绿色 <code>Code</code> 按钮
+  </sub>
+</p>
 
 *Lightweight open-source Windows desktop calendar tool for Feishu / Lark. Pin your schedule right onto the Windows wallpaper (taskbar-free, Win+D persistent, 4x2 frosted cards, direct `feishu://` client launch), click/drag directly on the calendar grid to create or reschedule personal events with 8-second Undo, and optionally batch-add events with natural language.*
 
@@ -63,6 +80,8 @@
 
 ---
 
+<a id="install"></a>
+
 ## 怎么安装？（不会写代码也能 2 分钟用上）
 
 ### 方法一：最省事，直接丢给你的 AI 助手帮你装（推荐）
@@ -88,7 +107,7 @@
    lark-cli config init
    lark-cli auth login
    ```
-2. 前往本仓库 [Releases 下载页](https://github.com/haruna-AIdev/lark-desk-calendar/releases) 下载 `lark-desk-calendar.exe`（约 3.70 MB），双击直接运行。
+2. **[点击直接下载最新版 `lark-desk-calendar.exe`](https://github.com/haruna-AIdev/lark-desk-calendar/releases/latest/download/lark-desk-calendar.exe)**（约 3.70 MB，链接永远自动指向当前最新版，下载后双击直接运行；想看更新内容可点 [最新版 Release 说明](https://github.com/haruna-AIdev/lark-desk-calendar/releases/latest)。注意不要点页面上方的绿色 `Code` 按钮下载源码包）。
 3. **关于首次双击的系统提醒**：个人开源项目未购买商业代码签名证书（Windows 签名状态为 `NotSigned`），首次打开可能弹出“Windows 已保护你的电脑”，点「更多信息」→「仍要运行」即可。如果公司电脑限制运行未签名软件，请使用下方方法三自行本地编译。
 4. 可选校验下载文件完整性（PowerShell）：
    ```powershell
