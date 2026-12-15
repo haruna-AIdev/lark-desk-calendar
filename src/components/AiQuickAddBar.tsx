@@ -5,13 +5,13 @@ import {
   formatLocalIsoWithOffset,
 } from "../lib/dateUtils";
 import { quickAddEventWithLlm } from "../lib/tauri";
-import type { AiQuickAddConfig, QuickAddOutcome } from "../types/calendar";
+import type { AiQuickAddConfig, QuickAddBatchOutcome } from "../types/calendar";
 
 interface AiQuickAddBarProps {
   open: boolean;
   config: AiQuickAddConfig;
   onClose: () => void;
-  onCreated: (outcome: QuickAddOutcome) => void;
+  onCreated: (outcome: QuickAddBatchOutcome) => void;
 }
 
 function createIdempotencyKey(): string {
@@ -27,7 +27,7 @@ export function AiQuickAddBar({
   onClose,
   onCreated,
 }: AiQuickAddBarProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,9 +38,16 @@ export function AiQuickAddBar({
   useEffect(() => {
     if (open) {
       setError(null);
-      setTimeout(() => inputRef.current?.focus(), 20);
+      setTimeout(() => textareaRef.current?.focus(), 20);
     }
   }, [open]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 96)}px`;
+  }, [text, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -55,8 +62,7 @@ export function AiQuickAddBar({
 
   if (!open) return null;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitPrompt = async () => {
     const prompt = text.trim();
     if (!prompt || submitting) return;
 
@@ -78,6 +84,10 @@ export function AiQuickAddBar({
         idempotencyKey,
         cfg: config,
       });
+      if (outcome.created.length === 0) {
+        setError("未能写入任何日程，请检查内容后重试");
+        return;
+      }
       draftIdempRef.current = null;
       setText("");
       onClose();
@@ -94,21 +104,36 @@ export function AiQuickAddBar({
     }
   };
 
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitPrompt();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      // Never submit mid-composition when using Chinese IME or voice dictation
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      void submitPrompt();
+    }
+  };
+
   return (
     <div className="fixed inset-x-0 top-[46px] z-50 flex justify-center px-4 pointer-events-none">
-      <div className="w-full max-w-[540px] pointer-events-auto rounded-[10px] bg-white/98 backdrop-blur-md border border-[#3370FF]/35 shadow-[0_12px_32px_rgba(31,35,41,0.16)] overflow-hidden">
-        <form onSubmit={handleSubmit} className="flex items-center gap-2 px-3 py-2">
-          <input
-            ref={inputRef}
-            type="text"
+      <div className="w-full max-w-[560px] pointer-events-auto rounded-[10px] bg-white/98 backdrop-blur-md border border-[#3370FF]/35 shadow-[0_12px_32px_rgba(31,35,41,0.16)] overflow-hidden">
+        <form onSubmit={handleSubmit} className="flex items-end gap-2 px-3 py-2">
+          <textarea
+            ref={textareaRef}
+            rows={1}
             value={text}
             onChange={(e) => {
               setText(e.target.value);
               if (error) setError(null);
             }}
+            onKeyDown={handleKeyDown}
             disabled={submitting}
-            placeholder="说出或输入日程，如「明天下午3点半产品评审一小时，开视频会」…"
-            className="flex-1 min-w-0 bg-transparent text-[13px] text-[#1F2329] placeholder:text-[#8F959E] focus:outline-none select-text"
+            placeholder="说出或输入 1 条或多条日程，如「明天10点评审，下午3点半1-on-1，晚上8点健身」…"
+            className="flex-1 min-w-0 max-h-[96px] overflow-y-auto resize-none bg-transparent py-[3px] text-[13px] leading-[20px] text-[#1F2329] placeholder:text-[#8F959E] focus:outline-none select-text"
           />
           <button
             type="submit"
@@ -131,7 +156,7 @@ export function AiQuickAddBar({
             type="button"
             disabled={submitting}
             onClick={onClose}
-            className="w-[26px] h-[26px] shrink-0 rounded-[6px] flex items-center justify-center text-[#646A73] hover:bg-[#F2F3F5] cursor-pointer"
+            className="w-[26px] h-[28px] shrink-0 rounded-[6px] flex items-center justify-center text-[#646A73] hover:bg-[#F2F3F5] cursor-pointer"
             title="关闭 (Esc)"
           >
             <X className="w-3.5 h-3.5" />

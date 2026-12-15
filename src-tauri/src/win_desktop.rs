@@ -967,4 +967,20 @@ mod tests {
             resolved
         );
     }
+
+    #[test]
+    fn test_feishu_create_event_applink_preserves_time_params() {
+        let web = "https://applink.feishu.cn/client/calendar/event/create?startTime=1797318000&endTime=1797321600";
+        let resolved = resolve_preferred_url(web);
+        assert!(
+            resolved.ends_with("/client/calendar/event/create?startTime=1797318000&endTime=1797321600"),
+            "Query parameters were altered: {}",
+            resolved
+        );
+        assert!(
+            resolved.starts_with("feishu://applink.feishu.cn/") || resolved == web,
+            "Unexpected scheme: {}",
+            resolved
+        );
+    }
 }

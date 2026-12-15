@@ -604,7 +604,7 @@ pub async fn create_primary_event(input: CreateEventInput) -> Result<CreatedEven
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(64).collect::<String>());
+        .map(|s| s.chars().take(50).collect::<String>());
 
     let mut args: Vec<&str> = vec![
         "calendar",

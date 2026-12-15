@@ -20,6 +20,7 @@ interface MonthViewProps {
   selectedEventUid: string | null;
   onSelectEvent: (ev: ParsedCalendarEvent, rect: DOMRect) => void;
   onDoubleClickEvent: (ev: ParsedCalendarEvent) => void;
+  onDoubleClickDaySlot?: (day: Date) => void;
   onJumpToDay?: (day: Date) => void;
   surface: SurfaceMaterial;
 }
@@ -38,6 +39,7 @@ export function MonthView({
   selectedEventUid,
   onSelectEvent,
   onDoubleClickEvent,
+  onDoubleClickDaySlot,
   onJumpToDay,
   surface,
 }: MonthViewProps) {
@@ -249,7 +251,8 @@ export function MonthView({
           return (
             <div
               key={toDayKey(day)}
-              className={`border-r border-b ${borderClass} px-1.5 pt-1 pb-0.5 flex flex-col min-h-0 overflow-hidden ${
+              onDoubleClick={() => onDoubleClickDaySlot?.(day)}
+              className={`border-r border-b ${borderClass} px-1.5 pt-1 pb-0.5 flex flex-col min-h-0 overflow-hidden select-none ${
                 isToday ? todayCellBg : "bg-transparent"
               }`}
             >
@@ -257,6 +260,7 @@ export function MonthView({
                 <button
                   type="button"
                   onClick={() => onJumpToDay?.(day)}
+                  onDoubleClick={(e) => e.stopPropagation()}
                   className="cursor-pointer rounded-full focus:outline-none"
                   title={`查看 ${day.getMonth() + 1}月${day.getDate()}日 日视图`}
                 >
@@ -299,6 +303,7 @@ export function MonthView({
                         rect: cellRect,
                       });
                     }}
+                    onDoubleClick={(e) => e.stopPropagation()}
                     className="h-[18px] px-1.5 rounded-[3px] text-left text-[11px] text-[#646A73] hover:text-[#3370FF] hover:bg-black/[0.05] transition-colors cursor-pointer shrink-0"
                   >
                     还有 {hiddenCount} 项

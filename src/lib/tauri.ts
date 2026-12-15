@@ -5,7 +5,7 @@ import type {
   AiQuickAddConfig,
   CalendarInfo,
   LarkCliStatus,
-  QuickAddOutcome,
+  QuickAddBatchOutcome,
   RawCalendarEvent,
   SurfaceMaterial,
   WindowBounds,
@@ -105,8 +105,8 @@ export async function quickAddEventWithLlm(params: {
   calendarContext: string;
   idempotencyKey: string;
   cfg: Pick<AiQuickAddConfig, "baseUrl" | "apiKey" | "model">;
-}): Promise<QuickAddOutcome> {
-  return invoke<QuickAddOutcome>("quick_add_event_with_llm", {
+}): Promise<QuickAddBatchOutcome> {
+  return invoke<QuickAddBatchOutcome>("quick_add_event_with_llm", {
     req: {
       prompt: params.prompt,
       now_iso: params.nowIso,

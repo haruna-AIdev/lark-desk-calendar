@@ -246,3 +246,63 @@ export function parseRawEvent(
     hasMeeting,
   };
 }
+
+/** Snap a vertical click ratio [0, 1) within a 24h day column to a 30-min slot (default 1h duration). */
+export function computeSlotRangeFromRatio(
+  day: Date,
+  ratio: number
+): { start: Date; end: Date } {
+  const clamped = Math.min(0.9999, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+  const rawMinutes = clamped * 24 * 60;
+  const slotMinutes = Math.min(23 * 60 + 30, Math.max(0, Math.floor(rawMinutes / 30) * 30));
+  const start = new Date(
+    day.getFullYear(),
+    day.getMonth(),
+    day.getDate(),
+    Math.floor(slotMinutes / 60),
+    slotMinutes % 60,
+    0,
+    0
+  );
+  const durationMin = slotMinutes >= 23 * 60 + 30 ? 30 : 60;
+  const end = new Date(start.getTime() + durationMin * 60_000);
+  return { start, end };
+}
+
+/** Default 1-hour slot when double-clicking a day header, all-day row, or month cell. */
+export function computeDefaultDaySlotRange(
+  day: Date,
+  now: Date
+): { start: Date; end: Date } {
+  if (isSameDay(day, now)) {
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+    const nextHalfHour = Math.min(23 * 60 + 30, Math.ceil((nowMinutes + 1) / 30) * 30);
+    const start = new Date(
+      day.getFullYear(),
+      day.getMonth(),
+      day.getDate(),
+      Math.floor(nextHalfHour / 60),
+      nextHalfHour % 60,
+      0,
+      0
+    );
+    const durationMin = nextHalfHour >= 23 * 60 + 30 ? 30 : 60;
+    return { start, end: new Date(start.getTime() + durationMin * 60_000) };
+  }
+
+  const start = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 9, 0, 0, 0);
+  return { start, end: new Date(start.getTime() + 60 * 60_000) };
+}
+
+/** Official Feishu / Lark AppLink URL opening the Create Event view pre-filled with start/end unix seconds. */
+export function buildFeishuCreateEventUrl(
+  start: Date,
+  end: Date,
+  preferLark = false
+): string {
+  const host = preferLark ? "https://applink.larksuite.com" : "https://applink.feishu.cn";
+  const startSec = Math.floor(start.getTime() / 1000);
+  const rawEndSec = Math.floor(end.getTime() / 1000);
+  const endSec = rawEndSec > startSec ? rawEndSec : startSec + 3600;
+  return `${host}/client/calendar/event/create?startTime=${startSec}&endTime=${endSec}`;
+}

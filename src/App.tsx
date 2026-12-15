@@ -1,5 +1,5 @@
 import { AlertCircle, Check, Copy, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AiQuickAddBar } from "./components/AiQuickAddBar";
 import { AiSettingsModal } from "./components/AiSettingsModal";
 import { CompactWidgetView } from "./components/CompactWidgetView";
@@ -15,6 +15,8 @@ import { useNow } from "./hooks/useNow";
 import {
   addDays,
   addMonths,
+  buildFeishuCreateEventUrl,
+  computeDefaultDaySlotRange,
   formatTimeHM,
   isSameDay,
   isSameMonth,
@@ -41,7 +43,7 @@ import type {
   CalendarViewMode,
   CardPreset,
   ParsedCalendarEvent,
-  QuickAddOutcome,
+  QuickAddBatchOutcome,
   SelectedEventState,
   SurfaceMaterial,
   WindowBounds,
@@ -190,7 +192,7 @@ export function App() {
   const [aiConfig, setAiConfig] = useState<AiQuickAddConfig>(loadAiConfig);
   const [aiSettingsOpen, setAiSettingsOpen] = useState<boolean>(false);
   const [quickAddOpen, setQuickAddOpen] = useState<boolean>(false);
-  const [undoToast, setUndoToast] = useState<QuickAddOutcome | null>(null);
+  const [undoToast, setUndoToast] = useState<QuickAddBatchOutcome | null>(null);
 
   const lastCalendarSizeRef = useRef(CALENDAR_DEFAULT_SIZE);
   const prevTodayRef = useRef<Date>(today);
@@ -562,6 +564,11 @@ export function App() {
     });
   }, []);
 
+  const preferLarkHost = useMemo(
+    () => events.some((ev) => ev.app_link?.includes("applink.larksuite.com")),
+    [events]
+  );
+
   const handleDoubleClickEvent = useCallback((ev: ParsedCalendarEvent) => {
     setSelectedEvent(null);
     if (ev.app_link) {
@@ -570,6 +577,23 @@ export function App() {
       openExternalUrl(ev.vchat.meeting_url).catch(() => {});
     }
   }, []);
+
+  const handleDoubleClickTimeSlot = useCallback(
+    (start: Date, end: Date) => {
+      setSelectedEvent(null);
+      const url = buildFeishuCreateEventUrl(start, end, preferLarkHost);
+      openExternalUrl(url).catch(() => {});
+    },
+    [preferLarkHost]
+  );
+
+  const handleDoubleClickMonthDay = useCallback(
+    (day: Date) => {
+      const { start, end } = computeDefaultDaySlotRange(day, new Date());
+      handleDoubleClickTimeSlot(start, end);
+    },
+    [handleDoubleClickTimeSlot]
+  );
 
   const handleHideToTray = useCallback(() => {
     setSelectedEvent(null);
@@ -769,6 +793,7 @@ export function App() {
                   selectedEventUid={selectedEvent?.event.uid ?? null}
                   onSelectEvent={handleSelectEvent}
                   onDoubleClickEvent={handleDoubleClickEvent}
+                  onDoubleClickDaySlot={handleDoubleClickMonthDay}
                   onJumpToDay={(day) => {
                     setAnchorDate(day);
                     handleChangeView("day");
@@ -785,6 +810,7 @@ export function App() {
                   selectedEventUid={selectedEvent?.event.uid ?? null}
                   onSelectEvent={handleSelectEvent}
                   onDoubleClickEvent={handleDoubleClickEvent}
+                  onDoubleClickTimeSlot={handleDoubleClickTimeSlot}
                   scrollResetToken={scrollResetToken}
                   surface={surface}
                 />

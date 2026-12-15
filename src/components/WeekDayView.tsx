@@ -2,6 +2,8 @@ import { ArrowUp } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getPaletteForFeishuColor } from "../lib/colors";
 import {
+  computeDefaultDaySlotRange,
+  computeSlotRangeFromRatio,
   formatTimeHM,
   formatTimeRange,
   getGmtOffsetLabel,
@@ -29,6 +31,7 @@ interface WeekDayViewProps {
   selectedEventUid: string | null;
   onSelectEvent: (ev: ParsedCalendarEvent, rect: DOMRect) => void;
   onDoubleClickEvent: (ev: ParsedCalendarEvent) => void;
+  onDoubleClickTimeSlot?: (start: Date, end: Date) => void;
   scrollResetToken: number;
   surface: SurfaceMaterial;
 }
@@ -44,6 +47,7 @@ export function WeekDayView({
   selectedEventUid,
   onSelectEvent,
   onDoubleClickEvent,
+  onDoubleClickTimeSlot,
   scrollResetToken,
   surface,
 }: WeekDayViewProps) {
@@ -165,7 +169,11 @@ export function WeekDayView({
             return (
               <div
                 key={toDayKey(day)}
-                className={`border-l ${borderClass} px-2 pt-1 pb-1 flex flex-col`}
+                onDoubleClick={() => {
+                  const { start, end } = computeDefaultDaySlotRange(day, now);
+                  onDoubleClickTimeSlot?.(start, end);
+                }}
+                className={`border-l ${borderClass} px-2 pt-1 pb-1 flex flex-col select-none`}
               >
                 <span
                   className={`text-[11.5px] leading-[15px] ${
@@ -202,7 +210,11 @@ export function WeekDayView({
               return (
                 <div
                   key={toDayKey(day)}
-                  className={`border-l ${borderClass} px-1 py-0.5 flex flex-col gap-0.5 min-h-[24px]`}
+                  onDoubleClick={() => {
+                    const { start, end } = computeDefaultDaySlotRange(day, now);
+                    onDoubleClickTimeSlot?.(start, end);
+                  }}
+                  className={`border-l ${borderClass} px-1 py-0.5 flex flex-col gap-0.5 min-h-[24px] select-none`}
                 >
                   {items.map((ev) => {
                     const palette = getPaletteForFeishuColor(ev.resolvedColor);
@@ -294,7 +306,14 @@ export function WeekDayView({
                 return (
                   <div
                     key={toDayKey(day)}
-                    className={`relative h-full border-l ${borderClass}`}
+                    onDoubleClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      if (rect.height <= 0) return;
+                      const ratio = (e.clientY - rect.top) / rect.height;
+                      const { start, end } = computeSlotRangeFromRatio(day, ratio);
+                      onDoubleClickTimeSlot?.(start, end);
+                    }}
+                    className={`relative h-full border-l ${borderClass} select-none`}
                   >
                     {dayEvents.map((item) => {
                       const { event, topPx, heightPx, col, totalCols, isPast } = item;

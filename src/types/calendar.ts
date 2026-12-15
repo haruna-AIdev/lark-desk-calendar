@@ -117,3 +117,14 @@ export interface QuickAddOutcome {
   app_link: string | null;
   meeting_url: string | null;
 }
+
+export interface QuickAddFailedItem {
+  summary: string;
+  display_time: string;
+  error: string;
+}
+
+export interface QuickAddBatchOutcome {
+  created: QuickAddOutcome[];
+  failed: QuickAddFailedItem[];
+}

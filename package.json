@@ -1,7 +1,7 @@
 {
   "name": "lark-desk-calendar",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Lightweight Windows desktop calendar widget replicating native Feishu Calendar via lark-cli",
   "type": "module",
   "scripts": {

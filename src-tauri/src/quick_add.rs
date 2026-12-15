@@ -2,6 +2,8 @@ use crate::lark_cli::{create_primary_event, CreateEventInput};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+const MAX_BATCH_EVENTS: usize = 10;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuickAddLlmConfig {
     pub base_url: String,
@@ -31,7 +33,20 @@ pub struct QuickAddOutcome {
     pub meeting_url: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
+pub struct QuickAddFailedItem {
+    pub summary: String,
+    pub display_time: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuickAddBatchOutcome {
+    pub created: Vec<QuickAddOutcome>,
+    pub failed: Vec<QuickAddFailedItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct ParsedLlmEvent {
     summary: String,
     #[serde(default)]
@@ -45,6 +60,20 @@ struct ParsedLlmEvent {
     #[serde(default)]
     location: String,
     #[serde(default)]
+    need_video_meeting: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ValidatedLlmEvent {
+    summary: String,
+    description: String,
+    location: String,
+    is_all_day: bool,
+    start_timestamp: Option<i64>,
+    end_timestamp: Option<i64>,
+    start_iso_out: String,
+    end_iso_out: String,
+    display_time: String,
     need_video_meeting: bool,
 }
 
@@ -298,7 +327,7 @@ fn http_post_json(
             return Err("初始化 Windows HTTP 会话失败".to_string());
         }
 
-        let _ = WinHttpSetTimeouts(session, 8000, 10000, 15000, 30000);
+        let _ = WinHttpSetTimeouts(session, 8000, 10000, 15000, 45000);
 
         let host_w = to_wide(&url_info.host);
         let connect = WinHttpConnect(session, host_w.as_ptr(), url_info.port, 0);
@@ -596,16 +625,184 @@ fn format_verified_display_time(start: WallDateTime, end: WallDateTime, is_all_d
     }
 }
 
-fn extract_json_object(content: &str) -> Result<String, String> {
+fn extract_json_value(content: &str) -> Result<Value, String> {
     let trimmed = content.trim();
-    if let Some(start) = trimmed.find('{') {
-        if let Some(end) = trimmed.rfind('}') {
-            if end >= start {
-                return Ok(trimmed[start..=end].to_string());
+
+    // 1. Check fenced markdown code block(s) (e.g. ```json ... ```)
+    let mut search_from = 0usize;
+    while let Some(open_rel) = trimmed[search_from..].find("```") {
+        let after_ticks = search_from + open_rel + 3;
+        if let Some(newline_rel) = trimmed[after_ticks..].find('\n') {
+            let body_start = after_ticks + newline_rel + 1;
+            if let Some(close_rel) = trimmed[body_start..].find("```") {
+                let candidate = trimmed[body_start..body_start + close_rel].trim();
+                if let Ok(val) = serde_json::from_str::<Value>(candidate) {
+                    return Ok(val);
+                }
+                search_from = body_start + close_rel + 3;
+                continue;
+            }
+        }
+        break;
+    }
+
+    // 2. Direct full-string JSON parse
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(val);
+    }
+
+    // 3. Scan `{` / `[` boundaries with streaming Value deserialization so leading prose like `[提示]`
+    //    or trailing explanatory text after the JSON payload never breaks extraction.
+    for (idx, ch) in trimmed.char_indices() {
+        if ch != '{' && ch != '[' {
+            continue;
+        }
+        let mut de = serde_json::Deserializer::from_str(&trimmed[idx..]);
+        if let Ok(val) = Value::deserialize(&mut de) {
+            let looks_like_event_payload = match &val {
+                Value::Object(map) => map.contains_key("events") || map.contains_key("summary"),
+                Value::Array(arr) => arr.iter().all(|v| v.is_object()),
+                _ => false,
+            };
+            if looks_like_event_payload {
+                return Ok(val);
             }
         }
     }
+
     Err(format!("模型返回内容不含合法 JSON：{}", trimmed))
+}
+
+/// Accept `{ "events": [...] }`, a bare JSON array `[...]`, or a legacy single-event object `{ "summary": ... }`.
+fn parse_llm_events_json(content: &str) -> Result<Vec<ParsedLlmEvent>, String> {
+    let val = extract_json_value(content)?;
+
+    let events: Vec<ParsedLlmEvent> = match val {
+        Value::Object(ref map) if map.contains_key("events") => {
+            let arr = map
+                .get("events")
+                .filter(|v| v.is_array())
+                .ok_or_else(|| "模型返回的 events 字段不是数组".to_string())?;
+            serde_json::from_value(arr.clone())
+                .map_err(|e| format!("解析日程列表 JSON 失败：{}", e))?
+        }
+        Value::Array(_) => serde_json::from_value(val)
+            .map_err(|e| format!("解析日程数组 JSON 失败：{}", e))?,
+        Value::Object(ref map) if map.contains_key("summary") => {
+            let single: ParsedLlmEvent = serde_json::from_value(val)
+                .map_err(|e| format!("解析日程 JSON 失败：{}", e))?;
+            vec![single]
+        }
+        _ => {
+            return Err("模型返回 JSON 缺少有效的 events 数组或日程字段".to_string());
+        }
+    };
+
+    if events.is_empty() {
+        return Err("未能识别出任何有效日程，请补充时间或事项说明".to_string());
+    }
+    if events.len() > MAX_BATCH_EVENTS {
+        return Err(format!(
+            "单次快录最多支持同时添加 {} 条日程，请分批输入",
+            MAX_BATCH_EVENTS
+        ));
+    }
+
+    Ok(events)
+}
+
+fn format_item_prefix(idx: usize, summary: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        format!("第 {} 条日程", idx + 1)
+    } else {
+        format!("第 {} 条日程「{}」", idx + 1, trimmed)
+    }
+}
+
+fn validate_llm_events(parsed_events: Vec<ParsedLlmEvent>) -> Result<Vec<ValidatedLlmEvent>, String> {
+    let mut validated = Vec::with_capacity(parsed_events.len());
+
+    for (idx, parsed) in parsed_events.into_iter().enumerate() {
+        let summary = parsed.summary.trim().to_string();
+        if summary.is_empty() {
+            return Err(format!("第 {} 条日程缺少标题，请补充说明", idx + 1));
+        }
+        let prefix = format_item_prefix(idx, &summary);
+
+        let (start_ts, end_ts, start_iso_out, end_iso_out, display_time) = if parsed.is_all_day {
+            let s_date = parsed
+                .start_date
+                .as_deref()
+                .ok_or_else(|| format!("{}为全天日程但缺少开始日期，请补充说明", prefix))?;
+            let e_date = parsed
+                .end_date
+                .as_deref()
+                .ok_or_else(|| format!("{}为全天日程但缺少结束日期，请补充说明", prefix))?;
+            let s_wall = parse_date_strict(s_date).map_err(|e| format!("{}：{}", prefix, e))?;
+            let e_wall = parse_date_strict(e_date).map_err(|e| format!("{}：{}", prefix, e))?;
+            if e_wall.unix_days <= s_wall.unix_days {
+                return Err(format!(
+                    "{}全天结束日期早于或等于开始日期，已取消写入，请重试",
+                    prefix
+                ));
+            }
+            (
+                None,
+                None,
+                s_date.trim().to_string(),
+                e_date.trim().to_string(),
+                format_verified_display_time(s_wall, e_wall, true),
+            )
+        } else {
+            let s_iso = parsed
+                .start_iso
+                .as_deref()
+                .ok_or_else(|| format!("{}缺少开始时间，请补充说明", prefix))?;
+            let e_iso = parsed
+                .end_iso
+                .as_deref()
+                .ok_or_else(|| format!("{}缺少结束时间，请补充说明", prefix))?;
+            let (s, s_wall) = parse_iso8601_strict(s_iso).map_err(|e| format!("{}：{}", prefix, e))?;
+            let (e, e_wall) = parse_iso8601_strict(e_iso).map_err(|e| format!("{}：{}", prefix, e))?;
+            if e <= s {
+                return Err(format!(
+                    "{}结束时间早于或等于开始时间，为避免写错已取消写入，请换种说法重试",
+                    prefix
+                ));
+            }
+            (
+                Some(s),
+                Some(e),
+                s_iso.trim().to_string(),
+                e_iso.trim().to_string(),
+                format_verified_display_time(s_wall, e_wall, false),
+            )
+        };
+
+        validated.push(ValidatedLlmEvent {
+            summary,
+            description: parsed.description,
+            location: parsed.location,
+            is_all_day: parsed.is_all_day,
+            start_timestamp: start_ts,
+            end_timestamp: end_ts,
+            start_iso_out,
+            end_iso_out,
+            display_time,
+            need_video_meeting: parsed.need_video_meeting,
+        });
+    }
+
+    Ok(validated)
+}
+
+/// Derive a deterministic <= 50-char idempotency key per batch element so retries don't duplicate
+/// items while distinct items in the same batch never collide in Feishu.
+fn derive_batch_idempotency_key(base: Option<&str>, idx: usize) -> Option<String> {
+    let clean = base.map(str::trim).filter(|s| !s.is_empty())?;
+    let prefix: String = clean.chars().take(44).collect();
+    Some(format!("{}_{}", prefix, idx))
 }
 
 fn resolve_effective_api_key(url_info: &ParsedUrl, provided: &str) -> Result<String, String> {
@@ -656,7 +853,7 @@ pub async fn test_llm_connection(llm: QuickAddLlmConfig) -> Result<String, Strin
 }
 
 #[tauri::command]
-pub async fn quick_add_event_with_llm(req: QuickAddRequest) -> Result<QuickAddOutcome, String> {
+pub async fn quick_add_event_with_llm(req: QuickAddRequest) -> Result<QuickAddBatchOutcome, String> {
     let user_text = req.prompt.trim();
     if user_text.is_empty() {
         return Err("请输入日程安排内容".to_string());
@@ -672,24 +869,32 @@ pub async fn quick_add_event_with_llm(req: QuickAddRequest) -> Result<QuickAddOu
     }
 
     let system_prompt = format!(
-        "你是一个严谨的飞书个人日历解析助手。将用户的中文或英文自然语言（可能来自语音输入法，容忍少量同音错字）解析为单条日程 JSON。\n\
+        "你是一个严谨的飞书个人日历解析助手。将用户的中文或英文自然语言（通常来自连续语音输入法口述，容忍少量同音错字）解析为日程 JSON 列表。\n\
 当前本地时间：{now}\n\
 当前时区：{tz}\n\
 未来14天日期对照表（务必严格查表，禁止心算推错星期）：\n\
 {cal_ctx}\n\n\
+重要解析规则：\n\
+1. 用户的输入可能包含 1 条或多条日程（例如一连串列出几个不同时间点的会议、待办、健身等），必须把提及的**每一条**都完整提取到 `events` 数组中，按时间或提及顺序排列，绝不能只保留第一条而丢弃后面的日程；单次最多 10 条。\n\
+2. 跨分句日期继承：若多个时间点共享前面提到的日期（例如「明天上午10点开会，下午3点评审，晚上8点健身」或「周四上午A，下午B，后天上午C」），同一天内的后续分句必须继承前一个分句的日期；直到出现新的日期词（如「后天」「周五」「下周一」），再切换到新日期。\n\
+3. 禁止擅自展开重复日程：只有用户明确列出多件日程/多个时间点时才拆分为多条；若用户只说一条带周期规律的安排（例如「每天10点站会」），仅提取最近将发生的那 1 条，不要展开成多天大量日程。\n\
+4. 如果用户提到「视频会/线上会/飞书会/腾讯会/开会/对齐/拉会/面试」，need_video_meeting 设为 true，否则设为 false。\n\n\
 输出规则（只输出纯 JSON 对象，不要 markdown 代码块，不要任何多余解释）：\n\
 {{\n\
-  \"summary\": \"简洁准确的日程标题\",\n\
-  \"is_all_day\": false,\n\
-  \"start_iso\": \"YYYY-MM-DDTHH:MM:00+08:00（非全天必填，必须严格使用英文数字与当前时区偏移）\",\n\
-  \"end_iso\": \"YYYY-MM-DDTHH:MM:00+08:00（必须晚于 start_iso；未提时长默认开始后1小时；上午默认10:00-11:00，下午默认15:00-16:00，晚上默认20:00-21:00）\",\n\
-  \"start_date\": \"YYYY-MM-DD（仅全天日程填）\",\n\
-  \"end_date\": \"YYYY-MM-DD（仅全天日程填，为结束日的次日，如单日全天2026-12-10则填2026-12-11）\",\n\
-  \"description\": \"补充备注（没有则空字符串）\",\n\
-  \"location\": \"地点（没有则空字符串）\",\n\
-  \"need_video_meeting\": false\n\
-}}\n\
-如果用户提到“视频会/线上会/飞书会/腾讯会/开会/对齐/拉会/面试”，need_video_meeting 设为 true，否则设为 false。",
+  \"events\": [\n\
+    {{\n\
+      \"summary\": \"简洁准确的日程标题\",\n\
+      \"is_all_day\": false,\n\
+      \"start_iso\": \"YYYY-MM-DDTHH:MM:00+08:00（非全天必填，必须严格使用英文数字与当前时区偏移）\",\n\
+      \"end_iso\": \"YYYY-MM-DDTHH:MM:00+08:00（必须晚于 start_iso；未提时长默认开始后1小时；上午默认10:00-11:00，下午默认15:00-16:00，晚上默认20:00-21:00）\",\n\
+      \"start_date\": \"YYYY-MM-DD（仅全天日程填）\",\n\
+      \"end_date\": \"YYYY-MM-DD（仅全天日程填，为结束日的次日，如单日全天2026-12-10则填2026-12-11）\",\n\
+      \"description\": \"补充备注（没有则空字符串）\",\n\
+      \"location\": \"地点（没有则空字符串）\",\n\
+      \"need_video_meeting\": false\n\
+    }}\n\
+  ]\n\
+}}",
         now = req.now_iso,
         tz = req.timezone,
         cal_ctx = req.calendar_context
@@ -729,97 +934,83 @@ pub async fn quick_add_event_with_llm(req: QuickAddRequest) -> Result<QuickAddOu
         .and_then(|v| v.as_str())
         .ok_or_else(|| "模型返回格式异常（缺少 choices[0].message.content）".to_string())?;
 
-    let json_str = extract_json_object(content)?;
-    let parsed: ParsedLlmEvent =
-        serde_json::from_str(&json_str).map_err(|e| format!("解析日程 JSON 失败：{}", e))?;
+    let parsed_events = parse_llm_events_json(content)?;
+    let validated_events = validate_llm_events(parsed_events)?;
 
-    if parsed.summary.trim().is_empty() {
-        return Err("未能识别出日程标题，请补充说明".to_string());
+    let mut created_outcomes: Vec<QuickAddOutcome> = Vec::with_capacity(validated_events.len());
+    let mut failed_items: Vec<QuickAddFailedItem> = Vec::new();
+
+    for (idx, ev) in validated_events.into_iter().enumerate() {
+        let item_summary = ev.summary.clone();
+        let item_display_time = ev.display_time.clone();
+        let item_is_all_day = ev.is_all_day;
+        let item_start_iso = ev.start_iso_out.clone();
+        let item_end_iso = ev.end_iso_out.clone();
+
+        match create_primary_event(CreateEventInput {
+            summary: ev.summary,
+            description: Some(ev.description),
+            location_name: Some(ev.location),
+            is_all_day: ev.is_all_day,
+            start_timestamp: ev.start_timestamp,
+            end_timestamp: ev.end_timestamp,
+            start_date: if ev.is_all_day {
+                Some(item_start_iso.clone())
+            } else {
+                None
+            },
+            end_date: if ev.is_all_day {
+                Some(item_end_iso.clone())
+            } else {
+                None
+            },
+            timezone: Some(req.timezone.clone()),
+            need_video_meeting: ev.need_video_meeting,
+            idempotency_key: derive_batch_idempotency_key(req.idempotency_key.as_deref(), idx),
+        })
+        .await
+        {
+            Ok(created) => {
+                created_outcomes.push(QuickAddOutcome {
+                    event_id: created.event_id,
+                    summary: created.summary,
+                    display_time: item_display_time,
+                    is_all_day: item_is_all_day,
+                    start_iso: item_start_iso,
+                    end_iso: item_end_iso,
+                    app_link: created.app_link,
+                    meeting_url: created.meeting_url,
+                });
+            }
+            Err(err) => {
+                failed_items.push(QuickAddFailedItem {
+                    summary: item_summary,
+                    display_time: item_display_time,
+                    error: err,
+                });
+            }
+        }
     }
 
-    let (start_ts, end_ts, start_iso_out, end_iso_out, display_time) = if parsed.is_all_day {
-        let s_date = parsed
-            .start_date
-            .as_deref()
-            .ok_or_else(|| "全天日程缺少开始日期，请补充说明".to_string())?;
-        let e_date = parsed
-            .end_date
-            .as_deref()
-            .ok_or_else(|| "全天日程缺少结束日期，请补充说明".to_string())?;
-        let s_wall = parse_date_strict(s_date)?;
-        let e_wall = parse_date_strict(e_date)?;
-        if e_wall.unix_days <= s_wall.unix_days {
-            return Err("模型解析的全天日程结束日期早于或等于开始日期，已取消写入，请重试".to_string());
-        }
-        (
-            None,
-            None,
-            s_date.trim().to_string(),
-            e_date.trim().to_string(),
-            format_verified_display_time(s_wall, e_wall, true),
-        )
-    } else {
-        let s_iso = parsed
-            .start_iso
-            .as_deref()
-            .ok_or_else(|| "模型未返回开始时间，请补充说明".to_string())?;
-        let e_iso = parsed
-            .end_iso
-            .as_deref()
-            .ok_or_else(|| "模型未返回结束时间，请补充说明".to_string())?;
-        let (s, s_wall) = parse_iso8601_strict(s_iso)?;
-        let (e, e_wall) = parse_iso8601_strict(e_iso)?;
-        if e <= s {
-            return Err("模型解析的结束时间早于或等于开始时间，为避免写错已取消写入，请换种说法重试".to_string());
-        }
-        (
-            Some(s),
-            Some(e),
-            s_iso.trim().to_string(),
-            e_iso.trim().to_string(),
-            format_verified_display_time(s_wall, e_wall, false),
-        )
-    };
+    if created_outcomes.is_empty() {
+        let first_err = failed_items
+            .first()
+            .map(|f| format!("写入「{}」失败：{}", f.summary, f.error))
+            .unwrap_or_else(|| "写入飞书日历失败，请重试".to_string());
+        return Err(first_err);
+    }
 
-    let created = create_primary_event(CreateEventInput {
-        summary: parsed.summary.clone(),
-        description: Some(parsed.description),
-        location_name: Some(parsed.location),
-        is_all_day: parsed.is_all_day,
-        start_timestamp: start_ts,
-        end_timestamp: end_ts,
-        start_date: if parsed.is_all_day {
-            Some(start_iso_out.clone())
-        } else {
-            None
-        },
-        end_date: if parsed.is_all_day {
-            Some(end_iso_out.clone())
-        } else {
-            None
-        },
-        timezone: Some(req.timezone),
-        need_video_meeting: parsed.need_video_meeting,
-        idempotency_key: req.idempotency_key,
-    })
-    .await?;
-
-    Ok(QuickAddOutcome {
-        event_id: created.event_id,
-        summary: created.summary,
-        display_time,
-        is_all_day: parsed.is_all_day,
-        start_iso: start_iso_out,
-        end_iso: end_iso_out,
-        app_link: created.app_link,
-        meeting_url: created.meeting_url,
+    Ok(QuickAddBatchOutcome {
+        created: created_outcomes,
+        failed: failed_items,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        format_verified_display_time, parse_date_strict, parse_http_url, parse_iso8601_strict,
+        derive_batch_idempotency_key, format_verified_display_time, parse_date_strict,
+        parse_http_url, parse_iso8601_strict, parse_llm_events_json, validate_llm_events,
     };
 
     #[test]
@@ -869,5 +1060,92 @@ mod tests {
         assert_eq!(ol.port, 11434);
         assert!(parse_http_url("http://127.0.0.1:11434/v1").is_ok());
         assert!(parse_http_url("http://[::1]:11434/v1").is_ok());
+    }
+
+    #[test]
+    fn test_parse_llm_events_supports_wrapper_fences_array_and_single_fallback() {
+        let wrapped = r#"好的，[提示] 我已为你提取三条日程：
+```json
+{
+  "events": [
+    { "summary": "产品需求评审", "is_all_day": false, "start_iso": "2026-12-14T10:00:00+08:00", "end_iso": "2026-12-14T11:00:00+08:00", "need_video_meeting": true },
+    { "summary": "设计师 1-on-1", "is_all_day": false, "start_iso": "2026-12-14T15:30:00+08:00", "end_iso": "2026-12-14T16:30:00+08:00", "need_video_meeting": true },
+    { "summary": "健身跑步", "is_all_day": false, "start_iso": "2026-12-14T20:00:00+08:00", "end_iso": "2026-12-14T21:00:00+08:00", "need_video_meeting": false }
+  ]
+}
+```
+请确认。"#;
+        let parsed = parse_llm_events_json(wrapped).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].summary, "产品需求评审");
+        assert_eq!(parsed[2].summary, "健身跑步");
+
+        let bare_array = r#"[提示] 如下：
+[
+  { "summary": "早会", "start_iso": "2026-12-14T09:30:00+08:00", "end_iso": "2026-12-14T10:00:00+08:00" },
+  { "summary": "发版窗口", "is_all_day": true, "start_date": "2026-12-15", "end_date": "2026-12-16" }
+]"#;
+        let parsed_arr = parse_llm_events_json(bare_array).unwrap();
+        assert_eq!(parsed_arr.len(), 2);
+        assert!(parsed_arr[1].is_all_day);
+
+        let single_legacy = r#"{ "summary": "单条日程", "start_iso": "2026-12-14T14:00:00+08:00", "end_iso": "2026-12-14T15:00:00+08:00" }"#;
+        let parsed_single = parse_llm_events_json(single_legacy).unwrap();
+        assert_eq!(parsed_single.len(), 1);
+        assert_eq!(parsed_single[0].summary, "单条日程");
+    }
+
+    #[test]
+    fn test_parse_llm_events_rejects_empty_and_over_limit() {
+        assert!(parse_llm_events_json(r#"{ "events": [] }"#).is_err());
+
+        let eleven = (0..11)
+            .map(|i| format!(r#"{{"summary":"事项{}","start_iso":"2026-12-14T10:00:00+08:00","end_iso":"2026-12-14T11:00:00+08:00"}}"#, i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let payload = format!(r#"{{"events":[{}]}}"#, eleven);
+        let err = parse_llm_events_json(&payload).unwrap_err();
+        assert!(err.contains("10 条"));
+    }
+
+    #[test]
+    fn test_validate_llm_events_atomic_upfront_rejection() {
+        let bad_second = r#"{
+          "events": [
+            { "summary": "正常会议", "start_iso": "2026-12-14T10:00:00+08:00", "end_iso": "2026-12-14T11:00:00+08:00" },
+            { "summary": "时间倒挂的会", "start_iso": "2026-12-14T15:00:00+08:00", "end_iso": "2026-12-14T14:00:00+08:00" }
+          ]
+        }"#;
+        let parsed = parse_llm_events_json(bad_second).unwrap();
+        let err = validate_llm_events(parsed).unwrap_err();
+        assert!(err.contains("第 2 条日程"));
+        assert!(err.contains("时间倒挂的会"));
+
+        let bad_date = r#"{
+          "events": [
+            { "summary": "正常会议", "start_iso": "2026-12-14T10:00:00+08:00", "end_iso": "2026-12-14T11:00:00+08:00" },
+            { "summary": "坏日期", "is_all_day": true, "start_date": "2026-02-30", "end_date": "2026-03-01" }
+          ]
+        }"#;
+        let err2 = validate_llm_events(parse_llm_events_json(bad_date).unwrap()).unwrap_err();
+        assert!(err2.contains("第 2 条日程"));
+    }
+
+    #[test]
+    fn test_derive_batch_idempotency_key_bounds_and_uniqueness() {
+        assert_eq!(derive_batch_idempotency_key(None, 0), None);
+        assert_eq!(derive_batch_idempotency_key(Some("   "), 0), None);
+
+        let k0 = derive_batch_idempotency_key(Some("ldc_0123456789abcdef0123456789ab"), 0).unwrap();
+        let k1 = derive_batch_idempotency_key(Some("ldc_0123456789abcdef0123456789ab"), 1).unwrap();
+        assert_ne!(k0, k1);
+        assert_eq!(k0, "ldc_0123456789abcdef0123456789ab_0");
+        assert_eq!(k1, "ldc_0123456789abcdef0123456789ab_1");
+        assert!(k0.len() <= 50);
+
+        let long_base = "x".repeat(80);
+        let k9 = derive_batch_idempotency_key(Some(&long_base), 9).unwrap();
+        assert!(k9.len() <= 50);
+        assert!(k9.ends_with("_9"));
     }
 }
