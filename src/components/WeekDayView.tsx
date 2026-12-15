@@ -20,7 +20,18 @@ import {
   WORKDAY_SPAN_HOURS,
   WORKDAY_START_HOUR,
 } from "../lib/eventLayout";
-import type { ParsedCalendarEvent, SurfaceMaterial } from "../types/calendar";
+import type {
+  AnchorBox,
+  ParsedCalendarEvent,
+  QuickCreateDraftState,
+  SurfaceMaterial,
+} from "../types/calendar";
+
+interface PendingRescheduleOverlay {
+  uid: string;
+  startMs: number;
+  endMs: number;
+}
 
 interface WeekDayViewProps {
   mode: "week" | "day";
@@ -28,15 +39,63 @@ interface WeekDayViewProps {
   today: Date;
   now: Date;
   events: ParsedCalendarEvent[];
+  writableCalendarIds?: Set<string>;
   selectedEventUid: string | null;
+  createDraft?: QuickCreateDraftState | null;
+  pendingReschedule?: PendingRescheduleOverlay | null;
   onSelectEvent: (ev: ParsedCalendarEvent, rect: DOMRect) => void;
   onDoubleClickEvent: (ev: ParsedCalendarEvent) => void;
+  onClickTimeSlot?: (start: Date, end: Date, anchorRect: AnchorBox, isAllDay?: boolean) => void;
   onDoubleClickTimeSlot?: (start: Date, end: Date) => void;
+  onRescheduleEvent?: (ev: ParsedCalendarEvent, nextStart: Date, nextEnd: Date) => void;
+  onDragBlockedHint?: (message: string) => void;
   scrollResetToken: number;
   surface: SurfaceMaterial;
 }
 
+type EventDragMode = "move" | "resize-start" | "resize-end";
+
+interface ActiveEventDrag {
+  event: ParsedCalendarEvent;
+  mode: EventDragMode;
+  targetDayIdx: number;
+  startMin: number;
+  endMin: number;
+}
+
+interface ActiveSlotDrag {
+  dayIdx: number;
+  startMin: number;
+  endMin: number;
+}
+
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
+const SNAP_MINUTES = 15;
+const MIN_DURATION_MINUTES = 15;
+
+function snapMinutes(rawMin: number): number {
+  return Math.round(rawMin / SNAP_MINUTES) * SNAP_MINUTES;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, v));
+}
+
+function makeDayTime(day: Date, minutesFromMidnight: number): Date {
+  const safeMin = clamp(minutesFromMidnight, 0, 1440);
+  if (safeMin >= 1440) {
+    return new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1, 0, 0, 0, 0);
+  }
+  return new Date(
+    day.getFullYear(),
+    day.getMonth(),
+    day.getDate(),
+    Math.floor(safeMin / 60),
+    safeMin % 60,
+    0,
+    0
+  );
+}
 
 export function WeekDayView({
   mode,
@@ -44,20 +103,74 @@ export function WeekDayView({
   today,
   now,
   events,
+  writableCalendarIds,
   selectedEventUid,
+  createDraft = null,
+  pendingReschedule = null,
   onSelectEvent,
   onDoubleClickEvent,
+  onClickTimeSlot,
   onDoubleClickTimeSlot,
+  onRescheduleEvent,
+  onDragBlockedHint,
   scrollResetToken,
   surface,
 }: WeekDayViewProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const gridColsRef = useRef<HTMLDivElement>(null);
+  const singleClickTimerRef = useRef<number | null>(null);
+  const suppressClickUntilRef = useRef<number>(0);
+
   const [viewportH, setViewportH] = useState<number>(520);
+  const [activeEventDrag, setActiveEventDrag] = useState<ActiveEventDrag | null>(null);
+  const [activeSlotDrag, setActiveSlotDrag] = useState<ActiveSlotDrag | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (singleClickTimerRef.current !== null) {
+        window.clearTimeout(singleClickTimerRef.current);
+      }
+    };
+  }, []);
+
+  const scheduleSlotClick = (fn: () => void) => {
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+    }
+    singleClickTimerRef.current = window.setTimeout(() => {
+      singleClickTimerRef.current = null;
+      fn();
+    }, 210);
+  };
+
+  const cancelPendingSlotClick = () => {
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+      singleClickTimerRef.current = null;
+    }
+  };
 
   const days = useMemo(
     () => (mode === "week" ? getWeekDays(anchorDate) : [anchorDate]),
     [mode, anchorDate]
   );
+
+  // Merge optimistic pending reschedule overlay so dropped cards stay put while CLI patch completes
+  const effectiveEvents = useMemo(() => {
+    if (!pendingReschedule) return events;
+    return events.map((ev) => {
+      if (ev.uid !== pendingReschedule.uid) return ev;
+      const sDate = new Date(pendingReschedule.startMs);
+      const eInc = new Date(Math.max(pendingReschedule.startMs, pendingReschedule.endMs - 1));
+      return {
+        ...ev,
+        startMs: pendingReschedule.startMs,
+        endMs: pendingReschedule.endMs,
+        startDayKey: toDayKey(sDate),
+        endDayKeyInclusive: toDayKey(eInc),
+      };
+    });
+  }, [events, pendingReschedule]);
 
   // Always auto-fit 08:00 - 24:00 (16 full hours) into the live viewport height with zero scrolling needed
   useEffect(() => {
@@ -91,8 +204,8 @@ export function WeekDayView({
   );
 
   const earlyMorningCount = useMemo(
-    () => countEarlyMorningEvents(events, days),
-    [events, days]
+    () => countEarlyMorningEvents(effectiveEvents, days),
+    [effectiveEvents, days]
   );
 
   useEffect(() => {
@@ -103,9 +216,9 @@ export function WeekDayView({
 
   const allDayByDay = useMemo(() => {
     return days.map((day) =>
-      events.filter((ev) => ev.isAllDay && eventOccursOnDay(ev, day))
+      effectiveEvents.filter((ev) => ev.isAllDay && eventOccursOnDay(ev, day))
     );
-  }, [days, events]);
+  }, [days, effectiveEvents]);
 
   const hasAnyAllDay = useMemo(
     () => allDayByDay.some((list) => list.length > 0),
@@ -113,8 +226,8 @@ export function WeekDayView({
   );
 
   const timedByDay = useMemo(() => {
-    return days.map((day) => layoutTimedEventsForDay(events, day, nowMs, hourHeight));
-  }, [days, events, nowMs, hourHeight]);
+    return days.map((day) => layoutTimedEventsForDay(effectiveEvents, day, nowMs, hourHeight));
+  }, [days, effectiveEvents, nowMs, hourHeight]);
 
   const colCount = days.length;
   const isGlass = surface !== "feishu_solid";
@@ -133,6 +246,255 @@ export function WeekDayView({
       : surface === "acrylic"
         ? "bg-white/85 rounded-[3px]"
         : "bg-white/75 rounded-[3px]";
+
+  const canDragResizeEvent = (ev: ParsedCalendarEvent): boolean => {
+    if (ev.isAllDay) return false;
+    if (ev.recurring_event_id || ev.is_exception) return false;
+    if (writableCalendarIds && !writableCalendarIds.has(ev.calendar_id)) return false;
+    if (ev.organizer_calendar_id && ev.organizer_calendar_id !== ev.calendar_id) return false;
+    // Multi-day spanning timed events keep Feishu editor for safety
+    if (ev.startDayKey !== ev.endDayKeyInclusive) return false;
+    return true;
+  };
+
+  const getBlockedReason = (ev: ParsedCalendarEvent): string => {
+    if (ev.recurring_event_id || ev.is_exception) {
+      return "重复日程暂不支持直接拖拽改期，请双击前往飞书客户端修改";
+    }
+    if (writableCalendarIds && !writableCalendarIds.has(ev.calendar_id)) {
+      return "只读订阅日历无法直接拖拽修改";
+    }
+    if (ev.organizer_calendar_id && ev.organizer_calendar_id !== ev.calendar_id) {
+      return "他人组织的日程请双击前往飞书客户端协调改期";
+    }
+    return "跨天日程请双击前往飞书客户端修改";
+  };
+
+  const startEventPointerGesture = (
+    e: React.PointerEvent,
+    ev: ParsedCalendarEvent,
+    origDayIdx: number,
+    dragMode: EventDragMode
+  ) => {
+    if (e.button !== 0 || !onRescheduleEvent || pendingReschedule) return;
+    e.stopPropagation();
+
+    const editable = canDragResizeEvent(ev);
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const origStartDate = new Date(ev.startMs);
+    const origStartMin = origStartDate.getHours() * 60 + origStartDate.getMinutes();
+    const rawDurMin = Math.max(MIN_DURATION_MINUTES, Math.round((ev.endMs - ev.startMs) / 60_000));
+    const origEndMin = Math.min(1440, origStartMin + rawDurMin);
+
+    let active = false;
+    let blockedNotified = false;
+    let latestDrag: ActiveEventDrag | null = null;
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKey);
+    };
+
+    const onKey = (ke: KeyboardEvent) => {
+      if (ke.key === "Escape") {
+        cleanup();
+        setActiveEventDrag(null);
+      }
+    };
+
+    const onMove = (me: PointerEvent) => {
+      const dx = me.clientX - startClientX;
+      const dy = me.clientY - startClientY;
+      if (!active) {
+        if (Math.hypot(dx, dy) < 6) return;
+        if (!editable) {
+          if (!blockedNotified) {
+            blockedNotified = true;
+            suppressClickUntilRef.current = Date.now() + 260;
+            onDragBlockedHint?.(getBlockedReason(ev));
+          }
+          cleanup();
+          return;
+        }
+        active = true;
+        cancelPendingSlotClick();
+      }
+
+      const gridEl = gridColsRef.current;
+      if (!gridEl) return;
+      const gridRect = gridEl.getBoundingClientRect();
+      if (gridRect.height <= 0 || gridRect.width <= 0) return;
+
+      const deltaMin = snapMinutes(((me.clientY - startClientY) / gridRect.height) * 1440);
+      let targetDayIdx = origDayIdx;
+      let nextStartMin = origStartMin;
+      let nextEndMin = origEndMin;
+
+      if (dragMode === "move") {
+        targetDayIdx = clamp(
+          Math.floor(((me.clientX - gridRect.left) / gridRect.width) * colCount),
+          0,
+          colCount - 1
+        );
+        const dur = origEndMin - origStartMin;
+        nextStartMin = clamp(origStartMin + deltaMin, 0, Math.max(0, 1440 - dur));
+        nextEndMin = nextStartMin + dur;
+      } else if (dragMode === "resize-end") {
+        nextEndMin = clamp(origEndMin + deltaMin, origStartMin + MIN_DURATION_MINUTES, 1440);
+      } else {
+        nextStartMin = clamp(origStartMin + deltaMin, 0, origEndMin - MIN_DURATION_MINUTES);
+      }
+
+      latestDrag = {
+        event: ev,
+        mode: dragMode,
+        targetDayIdx,
+        startMin: nextStartMin,
+        endMin: nextEndMin,
+      };
+      setActiveEventDrag(latestDrag);
+    };
+
+    const onUp = () => {
+      cleanup();
+      if (!active || !latestDrag) {
+        setActiveEventDrag(null);
+        return;
+      }
+      suppressClickUntilRef.current = Date.now() + 280;
+      const committed = latestDrag;
+      setActiveEventDrag(null);
+
+      const targetDay = days[committed.targetDayIdx];
+      const nextStart = makeDayTime(targetDay, committed.startMin);
+      const nextEnd = makeDayTime(targetDay, committed.endMin);
+
+      if (
+        nextStart.getTime() !== ev.startMs ||
+        nextEnd.getTime() !== ev.endMs
+      ) {
+        onRescheduleEvent(ev, nextStart, nextEnd);
+      }
+    };
+
+    const onCancel = () => {
+      cleanup();
+      setActiveEventDrag(null);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKey);
+  };
+
+  const startEmptyColumnDragGesture = (
+    e: React.PointerEvent<HTMLDivElement>,
+    day: Date,
+    dayIdx: number
+  ) => {
+    if (e.button !== 0 || !onClickTimeSlot) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+
+    const colEl = e.currentTarget;
+    const colRect = colEl.getBoundingClientRect();
+    if (colRect.height <= 0) return;
+
+    const startClientY = e.clientY;
+    const startRatio = clamp((startClientY - colRect.top) / colRect.height, 0, 0.9999);
+    const anchorMin = clamp(
+      Math.floor((startRatio * 1440) / SNAP_MINUTES) * SNAP_MINUTES,
+      0,
+      1440 - SNAP_MINUTES
+    );
+
+    let dragging = false;
+    let latestSlot: ActiveSlotDrag | null = null;
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKey);
+    };
+
+    const onKey = (ke: KeyboardEvent) => {
+      if (ke.key === "Escape") {
+        cleanup();
+        setActiveSlotDrag(null);
+      }
+    };
+
+    const onMove = (me: PointerEvent) => {
+      if (!dragging) {
+        if (Math.abs(me.clientY - startClientY) < 10) return;
+        dragging = true;
+        cancelPendingSlotClick();
+      }
+
+      const liveRect = colEl.getBoundingClientRect();
+      const ratio = clamp((me.clientY - liveRect.top) / liveRect.height, 0, 1);
+      const currMin = clamp(snapMinutes(ratio * 1440), 0, 1440);
+
+      let sMin = anchorMin;
+      let eMin = currMin;
+      if (eMin < sMin) {
+        sMin = Math.min(currMin, anchorMin);
+        eMin = Math.max(anchorMin + SNAP_MINUTES, sMin + SNAP_MINUTES);
+      } else {
+        eMin = Math.max(sMin + SNAP_MINUTES, currMin);
+      }
+      eMin = Math.min(1440, eMin);
+      if (eMin <= sMin) {
+        sMin = Math.max(0, eMin - SNAP_MINUTES);
+      }
+
+      latestSlot = { dayIdx, startMin: sMin, endMin: eMin };
+      setActiveSlotDrag(latestSlot);
+    };
+
+    const onUp = () => {
+      cleanup();
+      if (!dragging || !latestSlot) {
+        setActiveSlotDrag(null);
+        return;
+      }
+      suppressClickUntilRef.current = Date.now() + 280;
+      const finalSlot = latestSlot;
+      setActiveSlotDrag(null);
+
+      const liveRect = colEl.getBoundingClientRect();
+      const start = makeDayTime(day, finalSlot.startMin);
+      const end = makeDayTime(day, finalSlot.endMin);
+      const slotTop = liveRect.top + (finalSlot.startMin / 1440) * liveRect.height;
+      const slotH = Math.max(
+        24,
+        ((finalSlot.endMin - finalSlot.startMin) / 1440) * liveRect.height
+      );
+      const anchor: AnchorBox = {
+        top: slotTop,
+        left: liveRect.left,
+        right: liveRect.right,
+        bottom: slotTop + slotH,
+        width: liveRect.width,
+        height: slotH,
+      };
+      onClickTimeSlot(start, end, anchor, false);
+    };
+
+    const onCancel = () => {
+      cleanup();
+      setActiveSlotDrag(null);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKey);
+  };
 
   const handleScrollEarlyMorning = () => {
     const el = scrollContainerRef.current;
@@ -169,7 +531,24 @@ export function WeekDayView({
             return (
               <div
                 key={toDayKey(day)}
+                onClick={(e) => {
+                  if (Date.now() < suppressClickUntilRef.current) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const anchor: AnchorBox = {
+                    top: rect.top,
+                    left: rect.left,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                    width: rect.width,
+                    height: rect.height,
+                  };
+                  scheduleSlotClick(() => {
+                    const { start, end } = computeDefaultDaySlotRange(day, now);
+                    onClickTimeSlot?.(start, end, anchor, false);
+                  });
+                }}
                 onDoubleClick={() => {
+                  cancelPendingSlotClick();
                   const { start, end } = computeDefaultDaySlotRange(day, now);
                   onDoubleClickTimeSlot?.(start, end);
                 }}
@@ -210,7 +589,25 @@ export function WeekDayView({
               return (
                 <div
                   key={toDayKey(day)}
+                  onClick={(e) => {
+                    if (Date.now() < suppressClickUntilRef.current) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const anchor: AnchorBox = {
+                      top: rect.top,
+                      left: rect.left,
+                      right: rect.right,
+                      bottom: rect.bottom,
+                      width: rect.width,
+                      height: rect.height,
+                    };
+                    scheduleSlotClick(() => {
+                      const s = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0);
+                      const endAllDay = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1, 0, 0, 0, 0);
+                      onClickTimeSlot?.(s, endAllDay, anchor, true);
+                    });
+                  }}
                   onDoubleClick={() => {
+                    cancelPendingSlotClick();
                     const { start, end } = computeDefaultDaySlotRange(day, now);
                     onDoubleClickTimeSlot?.(start, end);
                   }}
@@ -226,10 +623,12 @@ export function WeekDayView({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
+                          cancelPendingSlotClick();
                           onSelectEvent(ev, e.currentTarget.getBoundingClientRect());
                         }}
                         onDoubleClick={(e) => {
                           e.stopPropagation();
+                          cancelPendingSlotClick();
                           onDoubleClickEvent(ev);
                         }}
                         className={`w-full h-[19px] rounded-[4px] px-1.5 flex items-center text-left text-[11px] font-medium truncate transition-shadow cursor-pointer ${
@@ -298,15 +697,66 @@ export function WeekDayView({
             </div>
 
             <div
+              ref={gridColsRef}
               className="relative h-full grid"
               style={{ gridTemplateColumns: `repeat(${colCount}, minmax(0, 1fr))` }}
             >
               {days.map((day, dayIdx) => {
                 const dayEvents = timedByDay[dayIdx];
+                const showDraftBlock =
+                  !activeSlotDrag &&
+                  createDraft &&
+                  !createDraft.isAllDay &&
+                  isSameDay(createDraft.start, day);
+                const draftTopPx = showDraftBlock
+                  ? ((createDraft.start.getHours() * 60 + createDraft.start.getMinutes()) / 60) *
+                    hourHeight
+                  : 0;
+                const draftDurHours = showDraftBlock
+                  ? Math.max(
+                      0.5,
+                      Math.min(
+                        24 - (createDraft.start.getHours() + createDraft.start.getMinutes() / 60),
+                        (createDraft.end.getTime() - createDraft.start.getTime()) / 3600_000
+                      )
+                    )
+                  : 0;
+                const draftHeightPx = Math.max(20, draftDurHours * hourHeight);
+
+                const showSlotDrag = activeSlotDrag && activeSlotDrag.dayIdx === dayIdx;
+                const showEventGhost = activeEventDrag && activeEventDrag.targetDayIdx === dayIdx;
+
                 return (
                   <div
                     key={toDayKey(day)}
+                    onPointerDown={(e) => startEmptyColumnDragGesture(e, day, dayIdx)}
+                    onClick={(e) => {
+                      if (Date.now() < suppressClickUntilRef.current) return;
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      if (rect.height <= 0) return;
+                      const clickY = e.clientY;
+                      const ratio = (clickY - rect.top) / rect.height;
+                      const { start, end } = computeSlotRangeFromRatio(day, ratio);
+                      const slotStartMin = start.getHours() * 60 + start.getMinutes();
+                      const slotTop = rect.top + (slotStartMin / 1440) * rect.height;
+                      const slotH = Math.max(
+                        24,
+                        ((end.getTime() - start.getTime()) / 86400_000) * rect.height
+                      );
+                      const anchor: AnchorBox = {
+                        top: slotTop,
+                        left: rect.left,
+                        right: rect.right,
+                        bottom: slotTop + slotH,
+                        width: rect.width,
+                        height: slotH,
+                      };
+                      scheduleSlotClick(() => {
+                        onClickTimeSlot?.(start, end, anchor, false);
+                      });
+                    }}
                     onDoubleClick={(e) => {
+                      cancelPendingSlotClick();
                       const rect = e.currentTarget.getBoundingClientRect();
                       if (rect.height <= 0) return;
                       const ratio = (e.clientY - rect.top) / rect.height;
@@ -315,6 +765,75 @@ export function WeekDayView({
                     }}
                     className={`relative h-full border-l ${borderClass} select-none`}
                   >
+                    {/* Live Empty-Slot Drag Selection Preview */}
+                    {showSlotDrag && activeSlotDrag && (
+                      <div
+                        className="absolute left-[2px] right-[6px] rounded-[4px] bg-[#E1ECFF]/95 border border-[#3370FF] border-l-[3px] px-1.5 py-0.5 text-[11px] font-medium text-[#1456F0] shadow-[0_3px_10px_rgba(51,112,255,0.24)] z-25 pointer-events-none overflow-hidden"
+                        style={{
+                          top: `${(activeSlotDrag.startMin / 60) * hourHeight + 0.5}px`,
+                          height: `${Math.max(18, ((activeSlotDrag.endMin - activeSlotDrag.startMin) / 60) * hourHeight)}px`,
+                        }}
+                      >
+                        <div className="truncate leading-[15px]">
+                          添加日程,{" "}
+                          {formatTimeRange(
+                            makeDayTime(day, activeSlotDrag.startMin).getTime(),
+                            makeDayTime(day, activeSlotDrag.endMin).getTime()
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Live Create Popover Draft Preview */}
+                    {showDraftBlock && createDraft && (
+                      <div
+                        className="absolute left-[2px] right-[6px] rounded-[4px] bg-[#E1ECFF]/95 border border-[#3370FF] border-l-[3px] px-1.5 py-0.5 text-[11px] font-medium text-[#1456F0] shadow-[0_2px_8px_rgba(51,112,255,0.22)] z-20 pointer-events-none overflow-hidden"
+                        style={{
+                          top: `${draftTopPx + 0.5}px`,
+                          height: `${draftHeightPx}px`,
+                        }}
+                      >
+                        <div className="truncate leading-[15px]">
+                          {createDraft.summary.trim() || "添加日程"},{" "}
+                          {formatTimeRange(
+                            createDraft.start.getTime(),
+                            createDraft.end.getTime()
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Live Event Drag / Resize Floating Ghost */}
+                    {showEventGhost && activeEventDrag && (() => {
+                      const ghostPal = getPaletteForFeishuColor(
+                        activeEventDrag.event.resolvedColor
+                      );
+                      const ghostStartMs = makeDayTime(day, activeEventDrag.startMin).getTime();
+                      const ghostEndMs = makeDayTime(day, activeEventDrag.endMin).getTime();
+                      return (
+                        <div
+                          className="absolute left-[2px] right-[6px] rounded-[4px] px-1.5 py-0.5 ring-[1.5px] ring-[#3370FF] shadow-[0_8px_20px_rgba(51,112,255,0.28)] z-30 pointer-events-none overflow-hidden"
+                          style={{
+                            top: `${(activeEventDrag.startMin / 60) * hourHeight + 0.5}px`,
+                            height: `${Math.max(18, ((activeEventDrag.endMin - activeEventDrag.startMin) / 60) * hourHeight)}px`,
+                            backgroundColor: ghostPal.bg,
+                            borderLeft: `3px solid ${ghostPal.bar}`,
+                            color: ghostPal.title,
+                          }}
+                        >
+                          <div className="truncate text-[11px] font-semibold leading-[15px]">
+                            {activeEventDrag.event.summary}
+                          </div>
+                          <div
+                            className="truncate text-[10px] leading-[13px]"
+                            style={{ color: ghostPal.time }}
+                          >
+                            {formatTimeRange(ghostStartMs, ghostEndMs)}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {dayEvents.map((item) => {
                       const { event, topPx, heightPx, col, totalCols, isPast } = item;
                       const palette = getPaletteForFeishuColor(event.resolvedColor);
@@ -323,6 +842,9 @@ export function WeekDayView({
                       const isUltraCompact = heightPx <= 22;
                       const isSingleLine = heightPx <= 33;
                       const isSelected = selectedEventUid === event.uid;
+                      const isBeingDragged = activeEventDrag?.event.uid === event.uid;
+                      const isPendingSave = pendingReschedule?.uid === event.uid;
+                      const isEditable = canDragResizeEvent(event);
 
                       const rawBg = isNeedsAction
                         ? "#FFFFFF"
@@ -347,18 +869,30 @@ export function WeekDayView({
                         <button
                           key={event.uid}
                           type="button"
+                          onPointerDown={(e) =>
+                            startEventPointerGesture(e, event, dayIdx, "move")
+                          }
                           onClick={(e) => {
                             e.stopPropagation();
+                            cancelPendingSlotClick();
+                            if (Date.now() < suppressClickUntilRef.current) return;
                             onSelectEvent(event, e.currentTarget.getBoundingClientRect());
                           }}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
+                            cancelPendingSlotClick();
                             onDoubleClickEvent(event);
                           }}
-                          className={`absolute rounded-[4px] text-left overflow-hidden transition-shadow cursor-pointer ${
-                            isSelected
-                              ? "ring-[1.5px] ring-[#3370FF] shadow-md z-15"
-                              : "z-10 hover:brightness-[0.97]"
+                          className={`group absolute rounded-[4px] text-left overflow-hidden transition-shadow ${
+                            isEditable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+                          } ${
+                            isBeingDragged
+                              ? "opacity-35 z-10"
+                              : isPendingSave
+                                ? "ring-[1.5px] ring-[#3370FF]/70 opacity-85 z-15"
+                                : isSelected
+                                  ? "ring-[1.5px] ring-[#3370FF] shadow-md z-15"
+                                  : "z-10 hover:brightness-[0.97]"
                           }`}
                           style={{
                             top: `${topPx + 0.5}px`,
@@ -379,6 +913,28 @@ export function WeekDayView({
                               color: barColor,
                             }}
                           />
+
+                          {/* Top & Bottom Edge Resize Handles for Editable Personal Events */}
+                          {isEditable && heightPx >= 22 && (
+                            <span
+                              onPointerDown={(e) =>
+                                startEventPointerGesture(e, event, dayIdx, "resize-start")
+                              }
+                              onClick={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              className="absolute top-0 left-[4px] right-0 h-[5px] cursor-ns-resize z-20"
+                            />
+                          )}
+                          {isEditable && (
+                            <span
+                              onPointerDown={(e) =>
+                                startEventPointerGesture(e, event, dayIdx, "resize-end")
+                              }
+                              onClick={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              className="absolute bottom-0 left-[4px] right-0 h-[6px] cursor-ns-resize z-20"
+                            />
+                          )}
 
                           {isSingleLine ? (
                             <div

@@ -21,7 +21,7 @@ import type { SelectedEventState } from "../types/calendar";
 
 interface EventDetailPopoverProps {
   selected: SelectedEventState | null;
-  onClose: () => void;
+  onClose: (fromOutsidePointer?: boolean) => void;
   isCompactViewport?: boolean;
 }
 
@@ -73,16 +73,16 @@ export function EventDetailPopover({
     if (!selected) return;
     const handleMouseDown = (e: MouseEvent) => {
       if (cardRef.current && !cardRef.current.contains(e.target as Node)) {
-        onClose();
+        onClose(true);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onClose(false);
     };
-    document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("mousedown", handleMouseDown, true);
     document.addEventListener("keydown", handleKeyDown);
     return () => {
-      document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("mousedown", handleMouseDown, true);
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [selected, onClose]);
@@ -199,7 +199,7 @@ export function EventDetailPopover({
             type="button"
             onClick={() => {
               if (event.app_link) openExternalUrl(event.app_link);
-              onClose();
+              onClose(false);
             }}
             className="h-[25px] px-2 rounded-[5px] flex items-center gap-1 text-[12px] text-[#646A73] hover:bg-[#F2F3F5] hover:text-[#3370FF] transition-colors cursor-pointer"
             title="直接唤起飞书客户端查看或编辑"
@@ -210,7 +210,7 @@ export function EventDetailPopover({
         )}
         <button
           type="button"
-          onClick={onClose}
+          onClick={() => onClose(false)}
           className="w-[25px] h-[25px] rounded-[5px] flex items-center justify-center text-[#646A73] hover:bg-[#F2F3F5] hover:text-[#1F2329] transition-colors cursor-pointer"
           title="关闭"
         >

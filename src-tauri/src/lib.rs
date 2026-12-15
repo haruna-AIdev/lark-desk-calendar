@@ -5,8 +5,8 @@ mod win_desktop;
 
 use crate::lark_cli::{check_lark_cli, delete_primary_event, fetch_calendar_events, list_calendars};
 use crate::quick_add::{
-    delete_ai_api_key, load_ai_api_key, quick_add_event_with_llm, save_ai_api_key,
-    test_llm_connection,
+    create_manual_event, delete_ai_api_key, load_ai_api_key, quick_add_event_with_llm,
+    save_ai_api_key, test_llm_connection, update_event_time,
 };
 use crate::tray::{setup_tray, TrayControls};
 use crate::win_desktop::{
@@ -187,6 +187,8 @@ pub fn run() {
             delete_ai_api_key,
             test_llm_connection,
             quick_add_event_with_llm,
+            create_manual_event,
+            update_event_time,
             set_window_mode,
             set_surface_material,
             set_webview_zoom,

@@ -5,9 +5,12 @@ import type {
   AiQuickAddConfig,
   CalendarInfo,
   LarkCliStatus,
+  ManualCreateEventParams,
   QuickAddBatchOutcome,
+  QuickAddOutcome,
   RawCalendarEvent,
   SurfaceMaterial,
+  UpdateEventTimeOutcome,
   WindowBounds,
   WindowLayerMode,
 } from "../types/calendar";
@@ -118,6 +121,44 @@ export async function quickAddEventWithLlm(params: {
         api_key: params.cfg.apiKey,
         model: params.cfg.model,
       },
+    },
+  });
+}
+
+export async function createManualEvent(
+  params: ManualCreateEventParams
+): Promise<QuickAddOutcome> {
+  return invoke<QuickAddOutcome>("create_manual_event", {
+    req: {
+      calendar_id: params.calendarId || null,
+      summary: params.summary,
+      description: params.description,
+      is_all_day: params.isAllDay,
+      start_iso: params.startIso ?? null,
+      end_iso: params.endIso ?? null,
+      start_date: params.startDate ?? null,
+      end_date: params.endDate ?? null,
+      timezone: params.timezone,
+      need_video_meeting: params.needVideoMeeting,
+      idempotency_key: params.idempotencyKey,
+    },
+  });
+}
+
+export async function updateEventTime(params: {
+  calendarId: string;
+  eventId: string;
+  startIso: string;
+  endIso: string;
+  timezone: string;
+}): Promise<UpdateEventTimeOutcome> {
+  return invoke<UpdateEventTimeOutcome>("update_event_time", {
+    req: {
+      calendar_id: params.calendarId,
+      event_id: params.eventId,
+      start_iso: params.startIso,
+      end_iso: params.endIso,
+      timezone: params.timezone,
     },
   });
 }

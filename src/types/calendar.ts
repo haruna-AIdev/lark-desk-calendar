@@ -128,3 +128,50 @@ export interface QuickAddBatchOutcome {
   created: QuickAddOutcome[];
   failed: QuickAddFailedItem[];
 }
+
+export interface AnchorBox {
+  top: number;
+  left: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface QuickCreateDraftState {
+  start: Date;
+  end: Date;
+  isAllDay: boolean;
+  summary: string;
+  anchorRect: AnchorBox;
+}
+
+export interface ManualCreateEventParams {
+  calendarId?: string;
+  summary: string;
+  description: string;
+  isAllDay: boolean;
+  startIso?: string;
+  endIso?: string;
+  startDate?: string;
+  endDate?: string;
+  timezone: string;
+  needVideoMeeting: boolean;
+  idempotencyKey: string;
+}
+
+export interface UpdateEventTimeOutcome {
+  calendar_id: string;
+  event_id: string;
+  display_time: string;
+}
+
+export interface RescheduleUndoState {
+  calendarId: string;
+  eventId: string;
+  summary: string;
+  prevStartMs: number;
+  prevEndMs: number;
+  newDisplayTime: string;
+  appLink: string | null;
+}

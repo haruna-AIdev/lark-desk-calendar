@@ -1,4 +1,6 @@
-use crate::lark_cli::{create_primary_event, CreateEventInput};
+use crate::lark_cli::{
+    create_primary_event, patch_event_time, CreateEventInput, UpdateEventTimeInput,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -44,6 +46,24 @@ pub struct QuickAddFailedItem {
 pub struct QuickAddBatchOutcome {
     pub created: Vec<QuickAddOutcome>,
     pub failed: Vec<QuickAddFailedItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManualCreateEventRequest {
+    pub calendar_id: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_all_day: bool,
+    pub start_iso: Option<String>,
+    pub end_iso: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub timezone: String,
+    #[serde(default)]
+    pub need_video_meeting: bool,
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -948,6 +968,7 @@ pub async fn quick_add_event_with_llm(req: QuickAddRequest) -> Result<QuickAddBa
         let item_end_iso = ev.end_iso_out.clone();
 
         match create_primary_event(CreateEventInput {
+            calendar_id: None,
             summary: ev.summary,
             description: Some(ev.description),
             location_name: Some(ev.location),
@@ -1006,11 +1027,125 @@ pub async fn quick_add_event_with_llm(req: QuickAddRequest) -> Result<QuickAddBa
     })
 }
 
+fn validate_manual_event(req: &ManualCreateEventRequest) -> Result<ValidatedLlmEvent, String> {
+    let parsed = ParsedLlmEvent {
+        summary: req.summary.clone(),
+        is_all_day: req.is_all_day,
+        start_iso: req.start_iso.clone(),
+        end_iso: req.end_iso.clone(),
+        start_date: req.start_date.clone(),
+        end_date: req.end_date.clone(),
+        description: req.description.clone(),
+        location: String::new(),
+        need_video_meeting: req.need_video_meeting,
+    };
+    let mut list = validate_llm_events(vec![parsed])?;
+    list.pop()
+        .ok_or_else(|| "日程参数校验失败".to_string())
+}
+
+#[tauri::command]
+pub async fn create_manual_event(req: ManualCreateEventRequest) -> Result<QuickAddOutcome, String> {
+    let validated = validate_manual_event(&req)?;
+    let start_iso_out = validated.start_iso_out.clone();
+    let end_iso_out = validated.end_iso_out.clone();
+    let display_time = validated.display_time.clone();
+    let is_all_day = validated.is_all_day;
+
+    let created = create_primary_event(CreateEventInput {
+        calendar_id: req.calendar_id.clone(),
+        summary: validated.summary,
+        description: Some(validated.description),
+        location_name: None,
+        is_all_day,
+        start_timestamp: validated.start_timestamp,
+        end_timestamp: validated.end_timestamp,
+        start_date: if is_all_day {
+            Some(start_iso_out.clone())
+        } else {
+            None
+        },
+        end_date: if is_all_day {
+            Some(end_iso_out.clone())
+        } else {
+            None
+        },
+        timezone: Some(req.timezone),
+        need_video_meeting: validated.need_video_meeting,
+        idempotency_key: req.idempotency_key,
+    })
+    .await?;
+
+    Ok(QuickAddOutcome {
+        event_id: created.event_id,
+        summary: created.summary,
+        display_time,
+        is_all_day,
+        start_iso: start_iso_out,
+        end_iso: end_iso_out,
+        app_link: created.app_link,
+        meeting_url: created.meeting_url,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateEventTimeRequest {
+    pub calendar_id: String,
+    pub event_id: String,
+    pub start_iso: String,
+    pub end_iso: String,
+    pub timezone: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateEventTimeOutcome {
+    pub calendar_id: String,
+    pub event_id: String,
+    pub display_time: String,
+}
+
+fn validate_update_event_time(
+    req: &UpdateEventTimeRequest,
+) -> Result<(i64, i64, String), String> {
+    if req.calendar_id.trim().is_empty() || req.event_id.trim().is_empty() {
+        return Err("缺少有效的日历或日程 ID".to_string());
+    }
+    let (s, s_wall) = parse_iso8601_strict(&req.start_iso)?;
+    let (e, e_wall) = parse_iso8601_strict(&req.end_iso)?;
+    if e <= s {
+        return Err("日程结束时间必须晚于开始时间".to_string());
+    }
+    Ok((s, e, format_verified_display_time(s_wall, e_wall, false)))
+}
+
+#[tauri::command]
+pub async fn update_event_time(
+    req: UpdateEventTimeRequest,
+) -> Result<UpdateEventTimeOutcome, String> {
+    let (start_ts, end_ts, display_time) = validate_update_event_time(&req)?;
+    patch_event_time(UpdateEventTimeInput {
+        calendar_id: req.calendar_id.clone(),
+        event_id: req.event_id.clone(),
+        start_timestamp: start_ts,
+        end_timestamp: end_ts,
+        timezone: Some(req.timezone),
+    })
+    .await?;
+
+    Ok(UpdateEventTimeOutcome {
+        calendar_id: req.calendar_id,
+        event_id: req.event_id,
+        display_time,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         derive_batch_idempotency_key, format_verified_display_time, parse_date_strict,
         parse_http_url, parse_iso8601_strict, parse_llm_events_json, validate_llm_events,
+        validate_manual_event, validate_update_event_time, ManualCreateEventRequest,
+        UpdateEventTimeRequest,
     };
 
     #[test]
@@ -1147,5 +1282,74 @@ mod tests {
         let k9 = derive_batch_idempotency_key(Some(&long_base), 9).unwrap();
         assert!(k9.len() <= 50);
         assert!(k9.ends_with("_9"));
+    }
+
+    #[test]
+    fn test_validate_manual_event_timed_and_all_day() {
+        let timed = ManualCreateEventRequest {
+            calendar_id: Some("primary".to_string()),
+            summary: "产品同步".to_string(),
+            description: "讨论 v1.1".to_string(),
+            is_all_day: false,
+            start_iso: Some("2026-12-15T16:00:00+08:00".to_string()),
+            end_iso: Some("2026-12-15T16:30:00+08:00".to_string()),
+            start_date: None,
+            end_date: None,
+            timezone: "Asia/Shanghai".to_string(),
+            need_video_meeting: true,
+            idempotency_key: Some("ldc_manual_1".to_string()),
+        };
+        let v = validate_manual_event(&timed).unwrap();
+        assert_eq!(v.display_time, "12月15日 (周二) 16:00 - 16:30");
+        assert!(v.need_video_meeting);
+
+        let all_day = ManualCreateEventRequest {
+            calendar_id: None,
+            summary: "外出调研".to_string(),
+            description: String::new(),
+            is_all_day: true,
+            start_iso: None,
+            end_iso: None,
+            start_date: Some("2026-12-16".to_string()),
+            end_date: Some("2026-12-17".to_string()),
+            timezone: "Asia/Shanghai".to_string(),
+            need_video_meeting: false,
+            idempotency_key: None,
+        };
+        let v2 = validate_manual_event(&all_day).unwrap();
+        assert_eq!(v2.display_time, "12月16日 (周三) 全天");
+        assert!(v2.is_all_day);
+
+        let empty_title = ManualCreateEventRequest {
+            summary: "   ".to_string(),
+            ..timed
+        };
+        assert!(validate_manual_event(&empty_title).is_err());
+    }
+
+    #[test]
+    fn test_validate_update_event_time() {
+        let ok_req = UpdateEventTimeRequest {
+            calendar_id: "cal_1".to_string(),
+            event_id: "evt_1".to_string(),
+            start_iso: "2026-12-16T14:15:00+08:00".to_string(),
+            end_iso: "2026-12-16T15:30:00+08:00".to_string(),
+            timezone: "Asia/Shanghai".to_string(),
+        };
+        let (s, e, disp) = validate_update_event_time(&ok_req).unwrap();
+        assert!(e > s);
+        assert_eq!(disp, "12月16日 (周三) 14:15 - 15:30");
+
+        let bad_order = UpdateEventTimeRequest {
+            end_iso: "2026-12-16T14:00:00+08:00".to_string(),
+            ..ok_req.clone()
+        };
+        assert!(validate_update_event_time(&bad_order).is_err());
+
+        let missing_id = UpdateEventTimeRequest {
+            event_id: " ".to_string(),
+            ..ok_req
+        };
+        assert!(validate_update_event_time(&missing_id).is_err());
     }
 }

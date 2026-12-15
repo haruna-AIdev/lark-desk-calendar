@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -17,10 +17,11 @@ const MIN_SPLIT_SECONDS: i64 = 12 * 3_600;
 const MAX_ADAPTIVE_SPLIT_DEPTH: u8 = 5;
 const CLI_TIMEOUT_SECS: u64 = 25;
 
-/// Track event IDs created by this app during the current session so Undo can NEVER delete arbitrary old events.
-fn session_created_ids() -> &'static Mutex<HashSet<String>> {
-    static IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(HashSet::new()))
+/// Track (event_id -> calendar_id) created by this app during the current session so Undo
+/// can delete on the right calendar while NEVER deleting arbitrary old events.
+fn session_created_events() -> &'static Mutex<HashMap<String, String>> {
+    static IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    IDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -525,6 +526,7 @@ pub struct CreatedEventResult {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateEventInput {
+    pub calendar_id: Option<String>,
     pub summary: String,
     pub description: Option<String>,
     pub location_name: Option<String>,
@@ -606,12 +608,19 @@ pub async fn create_primary_event(input: CreateEventInput) -> Result<CreatedEven
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(50).collect::<String>());
 
+    let target_calendar = input
+        .calendar_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("primary");
+
     let mut args: Vec<&str> = vec![
         "calendar",
         "events",
         "create",
         "--calendar-id",
-        "primary",
+        target_calendar,
         "--data",
         &data_str,
     ];
@@ -635,8 +644,8 @@ pub async fn create_primary_event(input: CreateEventInput) -> Result<CreatedEven
         .ok_or_else(|| "飞书接口未返回 event_id".to_string())?
         .to_string();
 
-    if let Ok(mut guard) = session_created_ids().lock() {
-        guard.insert(event_id.clone());
+    if let Ok(mut guard) = session_created_events().lock() {
+        guard.insert(event_id.clone(), target_calendar.to_string());
     }
 
     let summary = ev
@@ -664,6 +673,64 @@ pub async fn create_primary_event(input: CreateEventInput) -> Result<CreatedEven
     })
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateEventTimeInput {
+    pub calendar_id: String,
+    pub event_id: String,
+    pub start_timestamp: i64,
+    pub end_timestamp: i64,
+    pub timezone: Option<String>,
+}
+
+pub async fn patch_event_time(input: UpdateEventTimeInput) -> Result<(), String> {
+    let cal_id = input.calendar_id.trim();
+    let ev_id = input.event_id.trim();
+    if cal_id.is_empty() || ev_id.is_empty() {
+        return Err("缺少有效的日历或日程 ID".to_string());
+    }
+    if input.end_timestamp <= input.start_timestamp {
+        return Err("日程结束时间必须晚于开始时间".to_string());
+    }
+    let tz = input
+        .timezone
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Asia/Shanghai");
+
+    let body = serde_json::json!({
+        "start_time": {
+            "timestamp": input.start_timestamp.to_string(),
+            "timezone": tz
+        },
+        "end_time": {
+            "timestamp": input.end_timestamp.to_string(),
+            "timezone": tz
+        },
+        "need_notification": false
+    });
+    let data_str = body.to_string();
+
+    let (stdout, _) = run_lark_cli(&[
+        "calendar",
+        "events",
+        "patch",
+        "--calendar-id",
+        cal_id,
+        "--event-id",
+        ev_id,
+        "--data",
+        &data_str,
+        "--as",
+        "user",
+        "--format",
+        "json",
+    ])
+    .await?;
+
+    let _ = parse_cli_json_envelope(&stdout)?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn delete_primary_event(event_id: String) -> Result<(), String> {
     let trimmed = event_id.trim();
@@ -671,20 +738,20 @@ pub async fn delete_primary_event(event_id: String) -> Result<(), String> {
         return Err("无效的 event_id".to_string());
     }
 
-    let is_owned = session_created_ids()
+    let calendar_id = session_created_events()
         .lock()
-        .map(|guard| guard.contains(trimmed))
-        .unwrap_or(false);
-    if !is_owned {
+        .ok()
+        .and_then(|guard| guard.get(trimmed).cloned());
+    let Some(target_calendar) = calendar_id else {
         return Err("安全拦截：撤回仅允许删除本次由小组件新建的日程".to_string());
-    }
+    };
 
     let (stdout, _) = run_lark_cli(&[
         "calendar",
         "events",
         "delete",
         "--calendar-id",
-        "primary",
+        &target_calendar,
         "--event-id",
         trimmed,
         "--need-notification",
@@ -697,7 +764,7 @@ pub async fn delete_primary_event(event_id: String) -> Result<(), String> {
     .await?;
 
     let _ = parse_cli_json_envelope(&stdout)?;
-    if let Ok(mut guard) = session_created_ids().lock() {
+    if let Ok(mut guard) = session_created_events().lock() {
         guard.remove(trimmed);
     }
     Ok(())
@@ -710,7 +777,7 @@ fn _is_existing_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_instance_limit_error, session_created_ids};
+    use super::{looks_like_instance_limit_error, session_created_events};
 
     #[test]
     fn test_limit_error_detection() {
@@ -721,7 +788,13 @@ mod tests {
 
     #[test]
     fn test_session_ownership_guard() {
-        let guard = session_created_ids().lock().unwrap();
-        assert!(!guard.contains("arbitrary_foreign_event_id"));
+        let mut guard = session_created_events().lock().unwrap();
+        assert!(!guard.contains_key("arbitrary_foreign_event_id"));
+        guard.insert("test_owned_evt".to_string(), "cal_secondary".to_string());
+        assert_eq!(
+            guard.get("test_owned_evt").map(String::as_str),
+            Some("cal_secondary")
+        );
+        guard.remove("test_owned_evt");
     }
 }

@@ -7,6 +7,8 @@ import { EventDetailPopover } from "./components/EventDetailPopover";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { MonthView } from "./components/MonthView";
 import { QuickAddUndoToast } from "./components/QuickAddUndoToast";
+import { QuickCreateEventPopover } from "./components/QuickCreateEventPopover";
+import { RescheduleUndoToast } from "./components/RescheduleUndoToast";
 import { TopToolbar } from "./components/TopToolbar";
 import { WeekDayView } from "./components/WeekDayView";
 import { WindowResizeHandles } from "./components/WindowResizeHandles";
@@ -17,6 +19,7 @@ import {
   addMonths,
   buildFeishuCreateEventUrl,
   computeDefaultDaySlotRange,
+  formatLocalIsoWithOffset,
   formatTimeHM,
   isSameDay,
   isSameMonth,
@@ -37,13 +40,17 @@ import {
   setWindowMode as applyNativeWindowMode,
   subscribeTrayEvents,
   syncTrayOpacity,
+  updateEventTime,
 } from "./lib/tauri";
 import type {
   AiQuickAddConfig,
+  AnchorBox,
   CalendarViewMode,
   CardPreset,
   ParsedCalendarEvent,
   QuickAddBatchOutcome,
+  QuickCreateDraftState,
+  RescheduleUndoState,
   SelectedEventState,
   SurfaceMaterial,
   WindowBounds,
@@ -187,15 +194,27 @@ export function App() {
   );
   const [isHovered, setIsHovered] = useState<boolean>(false);
   const [selectedEvent, setSelectedEvent] = useState<SelectedEventState | null>(null);
+  const [createDraft, setCreateDraft] = useState<QuickCreateDraftState | null>(null);
   const [scrollResetToken, setScrollResetToken] = useState<number>(0);
   const [copiedLoginCmd, setCopiedLoginCmd] = useState<boolean>(false);
   const [aiConfig, setAiConfig] = useState<AiQuickAddConfig>(loadAiConfig);
   const [aiSettingsOpen, setAiSettingsOpen] = useState<boolean>(false);
   const [quickAddOpen, setQuickAddOpen] = useState<boolean>(false);
   const [undoToast, setUndoToast] = useState<QuickAddBatchOutcome | null>(null);
+  const [pendingReschedule, setPendingReschedule] = useState<{
+    uid: string;
+    startMs: number;
+    endMs: number;
+  } | null>(null);
+  const [rescheduleUndo, setRescheduleUndo] = useState<RescheduleUndoState | null>(null);
+  const [statusNotice, setStatusNotice] = useState<{
+    tone: "info" | "error";
+    text: string;
+  } | null>(null);
 
   const lastCalendarSizeRef = useRef(CALENDAR_DEFAULT_SIZE);
   const prevTodayRef = useRef<Date>(today);
+  const suppressSlotClickUntilRef = useRef<number>(0);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
 
@@ -409,6 +428,7 @@ export function App() {
   const handleSetCardMode = useCallback(
     (nextCard: boolean) => {
       setSelectedEvent(null);
+      setCreateDraft(null);
       setIsCardMode(nextCard);
       try {
         localStorage.setItem(STORAGE_CARD_MODE, String(nextCard));
@@ -494,12 +514,14 @@ export function App() {
   const handleGoToday = useCallback(() => {
     setAnchorDate(startOfDay(new Date()));
     setSelectedEvent(null);
+    setCreateDraft(null);
     setScrollResetToken((t) => t + 1);
   }, []);
 
   const handleStep = useCallback(
     (direction: -1 | 1) => {
       setSelectedEvent(null);
+      setCreateDraft(null);
       setAnchorDate((prev) => {
         if (viewMode === "month") return addMonths(prev, direction);
         if (viewMode === "week") return addDays(prev, direction * 7);
@@ -511,7 +533,11 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
         return;
       }
       if ((e.key === "t" || e.key === "T") && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -551,6 +577,7 @@ export function App() {
   }, [handleGoToday, refreshNow, handleChangeZoom, aiConfig.enabled]);
 
   const handleSelectEvent = useCallback((ev: ParsedCalendarEvent, rect: DOMRect) => {
+    setCreateDraft(null);
     setSelectedEvent({
       event: ev,
       anchorRect: {
@@ -564,13 +591,93 @@ export function App() {
     });
   }, []);
 
+  const handleCloseSelectedEvent = useCallback((fromOutsidePointer = false) => {
+    if (fromOutsidePointer) {
+      suppressSlotClickUntilRef.current = Date.now() + 360;
+    }
+    setSelectedEvent(null);
+  }, []);
+
+  const handleCloseCreateDraft = useCallback((fromOutsidePointer = false) => {
+    if (fromOutsidePointer) {
+      suppressSlotClickUntilRef.current = Date.now() + 360;
+    }
+    setCreateDraft(null);
+  }, []);
+
   const preferLarkHost = useMemo(
     () => events.some((ev) => ev.app_link?.includes("applink.larksuite.com")),
     [events]
   );
 
+  const writableCalendarIds = useMemo(
+    () =>
+      new Set(
+        calendars
+          .filter((cal) => cal.role === "owner" || cal.role === "writer")
+          .map((cal) => cal.calendar_id)
+      ),
+    [calendars]
+  );
+
+  useEffect(() => {
+    if (!statusNotice) return;
+    const timer = setTimeout(() => setStatusNotice(null), 3600);
+    return () => clearTimeout(timer);
+  }, [statusNotice]);
+
+  const handleRescheduleEvent = useCallback(
+    async (ev: ParsedCalendarEvent, nextStart: Date, nextEnd: Date) => {
+      setSelectedEvent(null);
+      setCreateDraft(null);
+      setStatusNotice(null);
+      setUndoToast(null);
+      setRescheduleUndo(null);
+      setPendingReschedule({
+        uid: ev.uid,
+        startMs: nextStart.getTime(),
+        endMs: nextEnd.getTime(),
+      });
+
+      try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
+        const outcome = await updateEventTime({
+          calendarId: ev.calendar_id,
+          eventId: ev.event_id,
+          startIso: formatLocalIsoWithOffset(nextStart),
+          endIso: formatLocalIsoWithOffset(nextEnd),
+          timezone: tz,
+        });
+        await refreshNow().catch(() => {});
+        setPendingReschedule(null);
+        setRescheduleUndo({
+          calendarId: ev.calendar_id,
+          eventId: ev.event_id,
+          summary: ev.summary,
+          prevStartMs: ev.startMs,
+          prevEndMs: ev.endMs,
+          newDisplayTime: outcome.display_time,
+          appLink: ev.app_link ?? null,
+        });
+      } catch (err) {
+        setPendingReschedule(null);
+        const msg = err instanceof Error ? err.message : String(err);
+        setStatusNotice({
+          tone: "error",
+          text: `调整日程时间失败：${msg}`,
+        });
+      }
+    },
+    [refreshNow]
+  );
+
+  const handleDragBlockedHint = useCallback((message: string) => {
+    setStatusNotice({ tone: "info", text: message });
+  }, []);
+
   const handleDoubleClickEvent = useCallback((ev: ParsedCalendarEvent) => {
     setSelectedEvent(null);
+    setCreateDraft(null);
     if (ev.app_link) {
       openExternalUrl(ev.app_link).catch(() => {});
     } else if (ev.hasMeeting && ev.vchat?.meeting_url) {
@@ -578,10 +685,34 @@ export function App() {
     }
   }, []);
 
-  const handleDoubleClickTimeSlot = useCallback(
-    (start: Date, end: Date) => {
+  const handleClickTimeSlot = useCallback(
+    (start: Date, end: Date, anchorRect: AnchorBox, isAllDay = false) => {
+      if (Date.now() < suppressSlotClickUntilRef.current) return;
       setSelectedEvent(null);
-      const url = buildFeishuCreateEventUrl(start, end, preferLarkHost);
+      setCreateDraft({
+        start,
+        end,
+        isAllDay,
+        summary: "",
+        anchorRect,
+      });
+    },
+    []
+  );
+
+  const handleClickMonthDay = useCallback(
+    (day: Date, anchorRect: AnchorBox) => {
+      const { start, end } = computeDefaultDaySlotRange(day, new Date());
+      handleClickTimeSlot(start, end, anchorRect, false);
+    },
+    [handleClickTimeSlot]
+  );
+
+  const handleDoubleClickTimeSlot = useCallback(
+    (start: Date, end: Date, summary?: string) => {
+      setSelectedEvent(null);
+      setCreateDraft(null);
+      const url = buildFeishuCreateEventUrl(start, end, preferLarkHost, summary);
       openExternalUrl(url).catch(() => {});
     },
     [preferLarkHost]
@@ -597,6 +728,7 @@ export function App() {
 
   const handleHideToTray = useCallback(() => {
     setSelectedEvent(null);
+    setCreateDraft(null);
     hideWindowToTray().catch(() => {});
   }, []);
 
@@ -791,10 +923,13 @@ export function App() {
                   now={now}
                   events={events}
                   selectedEventUid={selectedEvent?.event.uid ?? null}
+                  createDraft={createDraft}
                   onSelectEvent={handleSelectEvent}
                   onDoubleClickEvent={handleDoubleClickEvent}
+                  onClickDaySlot={handleClickMonthDay}
                   onDoubleClickDaySlot={handleDoubleClickMonthDay}
                   onJumpToDay={(day) => {
+                    setCreateDraft(null);
                     setAnchorDate(day);
                     handleChangeView("day");
                   }}
@@ -807,10 +942,16 @@ export function App() {
                   today={today}
                   now={now}
                   events={events}
+                  writableCalendarIds={writableCalendarIds}
                   selectedEventUid={selectedEvent?.event.uid ?? null}
+                  createDraft={createDraft}
+                  pendingReschedule={pendingReschedule}
                   onSelectEvent={handleSelectEvent}
                   onDoubleClickEvent={handleDoubleClickEvent}
+                  onClickTimeSlot={handleClickTimeSlot}
                   onDoubleClickTimeSlot={handleDoubleClickTimeSlot}
+                  onRescheduleEvent={handleRescheduleEvent}
+                  onDragBlockedHint={handleDragBlockedHint}
                   scrollResetToken={scrollResetToken}
                   surface={surface}
                 />
@@ -822,8 +963,25 @@ export function App() {
 
       <EventDetailPopover
         selected={selectedEvent}
-        onClose={() => setSelectedEvent(null)}
+        onClose={handleCloseSelectedEvent}
         isCompactViewport={showingCard}
+      />
+
+      <QuickCreateEventPopover
+        draft={createDraft}
+        calendars={calendars}
+        onUpdateDraft={(patch) => {
+          setCreateDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+        }}
+        onClose={handleCloseCreateDraft}
+        onCreated={(outcome) => {
+          setRescheduleUndo(null);
+          setUndoToast({ created: [outcome], failed: [] });
+          refreshNow().catch(() => {});
+        }}
+        onOpenMoreInFeishu={(start, end, summary) => {
+          handleDoubleClickTimeSlot(start, end, summary);
+        }}
       />
 
       {aiConfig.enabled && (
@@ -832,6 +990,7 @@ export function App() {
           config={aiConfig}
           onClose={() => setQuickAddOpen(false)}
           onCreated={(outcome) => {
+            setRescheduleUndo(null);
             setUndoToast(outcome);
             refreshNow().catch(() => {});
           }}
@@ -852,6 +1011,29 @@ export function App() {
           refreshNow().catch(() => {});
         }}
       />
+
+      <RescheduleUndoToast
+        state={rescheduleUndo}
+        onDismiss={() => setRescheduleUndo(null)}
+        onUndone={() => {
+          refreshNow().catch(() => {});
+        }}
+      />
+
+      {statusNotice && (
+        <div
+          className={`fixed left-1/2 -translate-x-1/2 z-50 max-w-[90%] rounded-[9px] px-3.5 py-2 text-[12px] shadow-[0_8px_24px_rgba(0,0,0,0.20)] backdrop-blur-md flex items-center gap-2 ${
+            undoToast || rescheduleUndo ? "bottom-[68px]" : "bottom-3"
+          } ${
+            statusNotice.tone === "error"
+              ? "bg-[#9E1C18]/94 text-white"
+              : "bg-[#1F2329]/90 text-white"
+          }`}
+        >
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 opacity-90" />
+          <span className="truncate">{statusNotice.text}</span>
+        </div>
+      )}
     </div>
   );
 }

@@ -294,15 +294,24 @@ export function computeDefaultDaySlotRange(
   return { start, end: new Date(start.getTime() + 60 * 60_000) };
 }
 
-/** Official Feishu / Lark AppLink URL opening the Create Event view pre-filled with start/end unix seconds. */
+/** Official Feishu / Lark AppLink URL opening the Create Event view pre-filled with start/end unix seconds (and optional summary). */
 export function buildFeishuCreateEventUrl(
   start: Date,
   end: Date,
-  preferLark = false
+  preferLark = false,
+  summary?: string
 ): string {
   const host = preferLark ? "https://applink.larksuite.com" : "https://applink.feishu.cn";
   const startSec = Math.floor(start.getTime() / 1000);
   const rawEndSec = Math.floor(end.getTime() / 1000);
   const endSec = rawEndSec > startSec ? rawEndSec : startSec + 3600;
-  return `${host}/client/calendar/event/create?startTime=${startSec}&endTime=${endSec}`;
+  const params = new URLSearchParams({
+    startTime: String(startSec),
+    endTime: String(endSec),
+  });
+  const trimmedSummary = summary?.trim();
+  if (trimmedSummary) {
+    params.set("summary", trimmedSummary);
+  }
+  return `${host}/client/calendar/event/create?${params.toString()}`;
 }

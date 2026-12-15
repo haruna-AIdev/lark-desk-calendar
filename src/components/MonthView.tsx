@@ -10,7 +10,12 @@ import {
   WEEKDAY_LABELS_ZH,
 } from "../lib/dateUtils";
 import { getEventsForMonthDay } from "../lib/eventLayout";
-import type { ParsedCalendarEvent, SurfaceMaterial } from "../types/calendar";
+import type {
+  AnchorBox,
+  ParsedCalendarEvent,
+  QuickCreateDraftState,
+  SurfaceMaterial,
+} from "../types/calendar";
 
 interface MonthViewProps {
   anchorDate: Date;
@@ -18,8 +23,10 @@ interface MonthViewProps {
   now: Date;
   events: ParsedCalendarEvent[];
   selectedEventUid: string | null;
+  createDraft?: QuickCreateDraftState | null;
   onSelectEvent: (ev: ParsedCalendarEvent, rect: DOMRect) => void;
   onDoubleClickEvent: (ev: ParsedCalendarEvent) => void;
+  onClickDaySlot?: (day: Date, anchorRect: AnchorBox) => void;
   onDoubleClickDaySlot?: (day: Date) => void;
   onJumpToDay?: (day: Date) => void;
   surface: SurfaceMaterial;
@@ -37,16 +44,44 @@ export function MonthView({
   now,
   events,
   selectedEventUid,
+  createDraft = null,
   onSelectEvent,
   onDoubleClickEvent,
+  onClickDaySlot,
   onDoubleClickDaySlot,
   onJumpToDay,
   surface,
 }: MonthViewProps) {
   const gridRef = useRef<HTMLDivElement>(null);
   const overflowRef = useRef<HTMLDivElement>(null);
+  const singleClickTimerRef = useRef<number | null>(null);
   const [maxVisibleRows, setMaxVisibleRows] = useState<number>(4);
   const [overflowDay, setOverflowDay] = useState<OverflowDayState | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (singleClickTimerRef.current !== null) {
+        window.clearTimeout(singleClickTimerRef.current);
+      }
+    };
+  }, []);
+
+  const scheduleDayClick = (fn: () => void) => {
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+    }
+    singleClickTimerRef.current = window.setTimeout(() => {
+      singleClickTimerRef.current = null;
+      fn();
+    }, 210);
+  };
+
+  const cancelPendingDayClick = () => {
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+      singleClickTimerRef.current = null;
+    }
+  };
 
   const days = useMemo(() => getMonthGridDays(anchorDate, false), [anchorDate]);
   const weekCount = Math.max(5, Math.ceil(days.length / 7));
@@ -118,10 +153,12 @@ export function MonthView({
           type="button"
           onClick={(e) => {
             e.stopPropagation();
+            cancelPendingDayClick();
             onSelectEvent(ev, e.currentTarget.getBoundingClientRect());
           }}
           onDoubleClick={(e) => {
             e.stopPropagation();
+            cancelPendingDayClick();
             onDoubleClickEvent(ev);
           }}
           className={`w-full h-[18px] rounded-[3px] px-1.5 flex items-center text-left text-[11px] font-medium truncate cursor-pointer transition-colors ${
@@ -152,10 +189,12 @@ export function MonthView({
         type="button"
         onClick={(e) => {
           e.stopPropagation();
+          cancelPendingDayClick();
           onSelectEvent(ev, e.currentTarget.getBoundingClientRect());
         }}
         onDoubleClick={(e) => {
           e.stopPropagation();
+          cancelPendingDayClick();
           onDoubleClickEvent(ev);
         }}
         className={`w-full ${
@@ -248,19 +287,47 @@ export function MonthView({
           const visibleEvents = dayEvents.slice(0, visibleCount);
           const hiddenCount = dayEvents.length - visibleEvents.length;
 
+          const isDraftDay = Boolean(createDraft && isSameDay(createDraft.start, day));
+
           return (
             <div
               key={toDayKey(day)}
-              onDoubleClick={() => onDoubleClickDaySlot?.(day)}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const anchor: AnchorBox = {
+                  top: rect.top,
+                  left: rect.left,
+                  right: rect.right,
+                  bottom: rect.bottom,
+                  width: rect.width,
+                  height: rect.height,
+                };
+                scheduleDayClick(() => onClickDaySlot?.(day, anchor));
+              }}
+              onDoubleClick={() => {
+                cancelPendingDayClick();
+                onDoubleClickDaySlot?.(day);
+              }}
               className={`border-r border-b ${borderClass} px-1.5 pt-1 pb-0.5 flex flex-col min-h-0 overflow-hidden select-none ${
-                isToday ? todayCellBg : "bg-transparent"
+                isDraftDay
+                  ? "bg-[#3370FF]/[0.07] ring-1 ring-inset ring-[#3370FF]/60"
+                  : isToday
+                    ? todayCellBg
+                    : "bg-transparent"
               }`}
             >
               <div className="h-[22px] mb-[1px] flex items-center shrink-0">
                 <button
                   type="button"
-                  onClick={() => onJumpToDay?.(day)}
-                  onDoubleClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    cancelPendingDayClick();
+                    onJumpToDay?.(day);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    cancelPendingDayClick();
+                  }}
                   className="cursor-pointer rounded-full focus:outline-none"
                   title={`查看 ${day.getMonth() + 1}月${day.getDate()}日 日视图`}
                 >
